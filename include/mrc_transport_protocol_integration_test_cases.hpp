@@ -15,9 +15,10 @@ namespace
     #define FIRST_RX_PSN_0 0x0A0B00 // first rx psn for the first QP tested
     #define FIRST_RX_PSN_3 0x200000
 
-    #define PMTU 1024
+    // PMTU comes from rocev2_config.hpp, the same value the DUT is compiled with
 
-    #define VERY_BIG_NUMBER 1000
+    // cycles to drain a group: the back-to-back burst 12a..13b carries 2 PMTU (4096 B) packets and needs more than 1000
+    #define VERY_BIG_NUMBER 5000
 
     #define RECVS 1000 // receive WQEs posted on every QP after its setup
 
@@ -93,6 +94,11 @@ namespace
         bool rkey_update;
         // receive WQEs posted after a reconnect, 0 = RECVS
         uint16_t recvs;
+
+        // IP ECN = CE (0b11) on this packet, as a congested switch marks it (7.5.5.1): the packet triggers a SACK, with m = SKIP (7.5.2.1)
+        bool ce;
+        // SACKs (pr = 0) this packet must trigger on the wire, -1 = not checked (checkGroupSacks still checks the shape of every SACK)
+        int8_t exp_sacks = -1;
 
         // how many cycles before feeding next packet
         int32_t after_cycles;
@@ -860,14 +866,14 @@ namespace
                   .rqmsn = 2, .msn = 1, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xA0000, .r_key = RKEY, .dmalen = 64, .immDt = 0xC0FFEE02, .payload = buildWritePayload(64,0x84),
                   .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x101, .exp_ack_msn = 2, .exp_syndrome = 0x00, .exp_imm = {0xC0FFEE02}, .rkey_update = true, .after_cycles = DRAIN}),
 
-        // an unsupported opcode (0xC4: not a Write, not a control packet) is dropped without touching the QP state.
-        // The write that follows is still processed: one PSN ahead, so it is out of order
+        // an unsupported opcode (0xC4: not a Write, not a control packet) with a new PSN: NAK Invalid Request (0x61) with its PSN,
+        // nothing written, QP to ERROR (Table 6-14 "Same as RC"). The Write that follows is dropped: the QP is in ERROR
         WRITE_TC({.name = "UNSUPPORTED 0xC4 28a", .opcode = 0xC4, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x102,
                   .rqmsn = 0, .msn = 2, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xA1000, .r_key = RKEY, .dmalen = 64, .immDt = 0, .payload = buildWritePayload(64,0x91),
-                  .exp_accepted = false, .exp_ack = false, .exp_cack_psn = 0, .exp_ack_msn = 0, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = DRAIN}),
+                  .exp_accepted = false, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x102, .exp_ack_msn = 2, .exp_syndrome = 0x61, .exp_imm = {}, .exp_sacks = 0, .after_cycles = DRAIN}),
         WRITE_TC({.name = "MRC_RDMA_WRITE_ONLY 28b", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x103,
                   .rqmsn = 0, .msn = 2, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xA2000, .r_key = RKEY, .dmalen = 64, .immDt = 0, .payload = buildWritePayload(64,0x92),
-                  .exp_accepted = true, .exp_ack = false, .exp_cack_psn = 0, .exp_ack_msn = 0, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = DRAIN}), // AR out of order: no Transport ACK until cack covers it (6.3.1 rule 4), a SACK instead
+                  .exp_accepted = false, .exp_ack = false, .exp_cack_psn = 0, .exp_ack_msn = 0, .exp_syndrome = 0x00, .exp_imm = {}, .exp_sacks = 0, .after_cycles = DRAIN}),
         
         // invalid QPs are silently dropped: 0x110 is beyond MAX_QPS (it aliases QP 0x10, PSN inside its window),
         // 0x20 was never set up (zero state: epsn 0, PSN 0 would be accepted)
@@ -925,6 +931,141 @@ namespace
         WRITE_TC({.name = "MRC_RDMA_WRITE_ONLY 32e", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x204,
                   .rqmsn = 0, .msn = 4, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xC5000, .r_key = RKEY, .dmalen = 64, .immDt = 0, .payload = buildWritePayload(64,0xB5),
                   .exp_accepted = false, .exp_ack = false, .exp_cack_psn = 0, .exp_ack_msn = 0, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = DRAIN}),
+        // ECN (7.5.2.1, 7.5.5.1): RSP_QP_3 set up again. a = 0 everywhere but 33d / 33f, so the SACKs of 33a / 33c / 33e come from CE
+        // alone (the 64-byte Writes count 1 KB each, far from the trigger threshold). The SACK of a CE packet has m = SKIP, the one
+        // of 33f (a, no CE) m = NONE again. 33b (no CE, no a) sends none. 33e is a duplicate of 33b: a Transport ACK and a SACK m = SKIP
+        WRITE_TC({.name = "ECN CE 33a", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 0, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x300,
+                  .rqmsn = 0, .msn = 0, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xC6000, .r_key = RKEY, .dmalen = 64, .immDt = 0, .payload = buildWritePayload(64,0xC1),
+                  .exp_accepted = true, .exp_ack = false, .exp_cack_psn = 0, .exp_ack_msn = 0, .exp_syndrome = 0x00, .exp_imm = {}, .reconnect = true, .ce = true, .exp_sacks = 1, .after_cycles = DRAIN}),
+        WRITE_TC({.name = "ECN no CE 33b", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 0, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x301,
+                  .rqmsn = 0, .msn = 1, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xC7000, .r_key = RKEY, .dmalen = 64, .immDt = 0, .payload = buildWritePayload(64,0xC2),
+                  .exp_accepted = true, .exp_ack = false, .exp_cack_psn = 0, .exp_ack_msn = 0, .exp_syndrome = 0x00, .exp_imm = {}, .ce = false, .exp_sacks = 0, .after_cycles = DRAIN}),
+        WRITE_TC({.name = "ECN CE ahead of hole 33c", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 0, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x303,
+                  .rqmsn = 0, .msn = 3, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xC8000, .r_key = RKEY, .dmalen = 64, .immDt = 0, .payload = buildWritePayload(64,0xC3),
+                  .exp_accepted = true, .exp_ack = false, .exp_cack_psn = 0, .exp_ack_msn = 0, .exp_syndrome = 0x00, .exp_imm = {}, .ce = true, .exp_sacks = 1, .after_cycles = DRAIN}),
+        WRITE_TC({.name = "ECN CE + a closes hole 33d", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x302,
+                  .rqmsn = 0, .msn = 2, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xC9000, .r_key = RKEY, .dmalen = 64, .immDt = 0, .payload = buildWritePayload(64,0xC4),
+                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x303, .exp_ack_msn = 4, .exp_syndrome = 0x00, .exp_imm = {}, .ce = true, .exp_sacks = 1, .after_cycles = DRAIN}),
+        WRITE_TC({.name = "ECN CE duplicate 33e", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 0, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x301,
+                  .rqmsn = 0, .msn = 1, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xCA000, .r_key = RKEY, .dmalen = 64, .immDt = 0, .payload = buildWritePayload(64,0xC5),
+                  .exp_accepted = false, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x303, .exp_ack_msn = 4, .exp_syndrome = 0x00, .exp_imm = {}, .ce = true, .exp_sacks = 1, .after_cycles = DRAIN}),
+        WRITE_TC({.name = "ECN a no CE 33f", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x304,
+                  .rqmsn = 0, .msn = 4, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xCB000, .r_key = RKEY, .dmalen = 64, .immDt = 0, .payload = buildWritePayload(64,0xC6),
+                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x304, .exp_ack_msn = 5, .exp_syndrome = 0x00, .exp_imm = {}, .ce = false, .exp_sacks = 1, .after_cycles = DRAIN}),
+        // Length errors (Table 6-14, 2 and 3: "Same as RC"): NAK Invalid Request (0x61) with the PSN of the packet, nothing written,
+        // no SACK even with a and CE, QP to ERROR (the next Write is dropped). RSP_QP_3 is set up again before every error case.
+        // The DMA length is the one of the whole message (Table 6-5): ONLY must carry exactly dmalen, any packet at most dmalen
+        WRITE_TC({.name = "LEN ONLY < dmalen, CE 34a", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x400,
+                  .rqmsn = 0, .msn = 0, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xE0000, .r_key = RKEY, .dmalen = 100, .immDt = 0, .payload = buildWritePayload(64,0xD1),
+                  .exp_accepted = false, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x400, .exp_ack_msn = 0, .exp_syndrome = 0x61, .exp_imm = {}, .reconnect = true, .ce = true, .exp_sacks = 0, .after_cycles = DRAIN}),
+        WRITE_TC({.name = "QP IN ERROR 34b", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x401,
+                  .rqmsn = 0, .msn = 0, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xE1000, .r_key = RKEY, .dmalen = 64, .immDt = 0, .payload = buildWritePayload(64,0xD2),
+                  .exp_accepted = false, .exp_ack = false, .exp_cack_psn = 0, .exp_ack_msn = 0, .exp_syndrome = 0x00, .exp_imm = {}, .exp_sacks = 0, .after_cycles = DRAIN}),
+        WRITE_TC({.name = "LEN ONLY > dmalen 34c", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x410,
+                  .rqmsn = 0, .msn = 0, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xE2000, .r_key = RKEY, .dmalen = 64, .immDt = 0, .payload = buildWritePayload(100,0xD3),
+                  .exp_accepted = false, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x410, .exp_ack_msn = 0, .exp_syndrome = 0x61, .exp_imm = {}, .reconnect = true, .exp_sacks = 0, .after_cycles = DRAIN}),
+        WRITE_TC({.name = "LEN ONLY > PMTU 34d", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x420,
+                  .rqmsn = 0, .msn = 0, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xE4000, .r_key = RKEY, .dmalen = PMTU+4, .immDt = 0, .payload = buildWritePayload(PMTU+4,0xD4),
+                  .exp_accepted = false, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x420, .exp_ack_msn = 0, .exp_syndrome = 0x61, .exp_imm = {}, .reconnect = true, .exp_sacks = 0, .after_cycles = DRAIN}),
+        WRITE_TC({.name = "LEN FIRST < PMTU 34e", .opcode = MRC_RDMA_WRITE_FIRST, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x430,
+                  .rqmsn = 0, .msn = 0, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xE8000, .r_key = RKEY, .dmalen = 2*PMTU, .immDt = 0, .payload = buildWritePayload(PMTU-4,0xD5),
+                  .exp_accepted = false, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x430, .exp_ack_msn = 0, .exp_syndrome = 0x61, .exp_imm = {}, .reconnect = true, .exp_sacks = 0, .after_cycles = DRAIN}),
+        WRITE_TC({.name = "LEN FIRST > dmalen 34f", .opcode = MRC_RDMA_WRITE_FIRST, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x440,
+                  .rqmsn = 0, .msn = 0, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xEC000, .r_key = RKEY, .dmalen = PMTU-4, .immDt = 0, .payload = buildWritePayload(PMTU,0xD6),
+                  .exp_accepted = false, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x440, .exp_ack_msn = 0, .exp_syndrome = 0x61, .exp_imm = {}, .reconnect = true, .exp_sacks = 0, .after_cycles = DRAIN}),
+        WRITE_TC({.name = "LEN MIDDLE > PMTU 34g", .opcode = MRC_RDMA_WRITE_MIDDLE, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x451,
+                  .rqmsn = 0, .msn = 0, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xF0000+PMTU, .r_key = RKEY, .dmalen = 3*PMTU, .immDt = 0, .payload = buildWritePayload(PMTU+4,0xD7),
+                  .exp_accepted = false, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x451, .exp_ack_msn = 0, .exp_syndrome = 0x61, .exp_imm = {}, .reconnect = true, .exp_sacks = 0, .after_cycles = DRAIN}),
+        WRITE_TC({.name = "LEN LAST 0 bytes 34h", .opcode = MRC_RDMA_WRITE_LAST, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x461,
+                  .rqmsn = 0, .msn = 0, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xF4000+PMTU, .r_key = RKEY, .dmalen = PMTU+8, .immDt = 0, .payload = buildWritePayload(0,0xD8),
+                  .exp_accepted = false, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x461, .exp_ack_msn = 0, .exp_syndrome = 0x61, .exp_imm = {}, .reconnect = true, .exp_sacks = 0, .after_cycles = DRAIN}),
+        WRITE_TC({.name = "LEN LAST > dmalen 34i", .opcode = MRC_RDMA_WRITE_LAST, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x471,
+                  .rqmsn = 0, .msn = 0, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xF8000, .r_key = RKEY, .dmalen = 64, .immDt = 0, .payload = buildWritePayload(100,0xD9),
+                  .exp_accepted = false, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x471, .exp_ack_msn = 0, .exp_syndrome = 0x61, .exp_imm = {}, .reconnect = true, .exp_sacks = 0, .after_cycles = DRAIN}),
+        WRITE_TC({.name = "LEN LAST_IMM 0 bytes 34j", .opcode = MRC_RDMA_WRITE_LAST_IMM, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x481,
+                  .rqmsn = 1, .msn = 0, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xF9000+PMTU, .r_key = RKEY, .dmalen = PMTU+8, .immDt = 0xBAD0000A, .payload = buildWritePayload(0,0xDA),
+                  .exp_accepted = false, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x481, .exp_ack_msn = 0, .exp_syndrome = 0x61, .exp_imm = {}, .reconnect = true, .exp_sacks = 0, .after_cycles = DRAIN}),
+        WRITE_TC({.name = "LEN ONLY_IMM < dmalen 34k", .opcode = MRC_RDMA_WRITE_ONLY_IMM, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x490,
+                  .rqmsn = 1, .msn = 0, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xFA000, .r_key = RKEY, .dmalen = 64, .immDt = 0xBAD0000B, .payload = buildWritePayload(60,0xDB),
+                  .exp_accepted = false, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x490, .exp_ack_msn = 0, .exp_syndrome = 0x61, .exp_imm = {}, .reconnect = true, .exp_sacks = 0, .after_cycles = DRAIN}),
+        // the same QP set up again: legal sizes at the limits are accepted. 0 byte ONLY; FIRST, MIDDLE and LAST of exactly PMTU; a 45 byte
+        // ONLY (3 pad bytes, not payload); a 45 byte ONLY_IMM with TSETH (the TSETH and the ImmDt are not payload either)
+        WRITE_TC({.name = "LEN ONLY 0 bytes 34l", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x4A0,
+                  .rqmsn = 0, .msn = 0, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xFB000, .r_key = RKEY, .dmalen = 0, .immDt = 0, .payload = buildWritePayload(0,0xDC),
+                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x4A0, .exp_ack_msn = 1, .exp_syndrome = 0x00, .exp_imm = {}, .reconnect = true, .after_cycles = DRAIN}),
+        WRITE_TC({.name = "LEN FIRST = PMTU 34m", .opcode = MRC_RDMA_WRITE_FIRST, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x4A1,
+                  .rqmsn = 0, .msn = 1, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0x100000, .r_key = RKEY, .dmalen = 3*PMTU, .immDt = 0, .payload = buildWritePayload(PMTU,0xDD),
+                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x4A1, .exp_ack_msn = 1, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = DRAIN}),
+        WRITE_TC({.name = "LEN MIDDLE = PMTU 34n", .opcode = MRC_RDMA_WRITE_MIDDLE, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x4A2,
+                  .rqmsn = 0, .msn = 1, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0x100000+PMTU, .r_key = RKEY, .dmalen = 3*PMTU, .immDt = 0, .payload = buildWritePayload(PMTU,0xDE),
+                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x4A2, .exp_ack_msn = 1, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = DRAIN}),
+        WRITE_TC({.name = "LEN LAST = PMTU 34o", .opcode = MRC_RDMA_WRITE_LAST, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x4A3,
+                  .rqmsn = 0, .msn = 1, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0x100000+2*PMTU, .r_key = RKEY, .dmalen = 3*PMTU, .immDt = 0, .payload = buildWritePayload(PMTU,0xDF),
+                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x4A3, .exp_ack_msn = 2, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = DRAIN}),
+        WRITE_TC({.name = "LEN ONLY pad 3 34p", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x4A4,
+                  .rqmsn = 0, .msn = 2, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0x104000, .r_key = RKEY, .dmalen = 45, .immDt = 0, .payload = buildWritePayload(45,0xE0),
+                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x4A4, .exp_ack_msn = 3, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = DRAIN}),
+        WRITE_TC({.name = "LEN ONLY_IMM TSETH pad 3 34q", .opcode = MRC_RDMA_WRITE_ONLY_IMM, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 1, .psn = FIRST_RX_PSN_3+0x4A5,
+                  .rqmsn = 1, .msn = 3, .tx_timestamp = 0x4321, .tsr = 0, .ftype = 1, .va = 0x105000, .r_key = RKEY, .dmalen = 45, .immDt = 0x600D0011, .payload = buildWritePayload(45,0xE1),
+                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x4A5, .exp_ack_msn = 4, .exp_syndrome = 0x00, .exp_imm = {0x600D0011}, .after_cycles = DRAIN}),
+        // checked only on a new PSN: a duplicate with a bad length is a duplicate (Transport ACK + SACK), an unsupported opcode on an old
+        // PSN and both out of the window are dropped silently. The QP stays in RTS: 34t and 34w are accepted
+        WRITE_TC({.name = "LEN bad on duplicate 34r", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x4A4,
+                  .rqmsn = 0, .msn = 2, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0x104000, .r_key = RKEY, .dmalen = 45, .immDt = 0, .payload = buildWritePayload(50,0xE2),
+                  .exp_accepted = false, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x4A5, .exp_ack_msn = 4, .exp_syndrome = 0x00, .exp_imm = {}, .exp_sacks = 1, .after_cycles = DRAIN}),
+        WRITE_TC({.name = "UNSUPPORTED 0xC4 duplicate 34s", .opcode = 0xC4, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x4A3,
+                  .rqmsn = 0, .msn = 2, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0x106000, .r_key = RKEY, .dmalen = 64, .immDt = 0, .payload = buildWritePayload(64,0xE3),
+                  .exp_accepted = false, .exp_ack = false, .exp_cack_psn = 0, .exp_ack_msn = 0, .exp_syndrome = 0x00, .exp_imm = {}, .exp_sacks = 0, .after_cycles = DRAIN}),
+        WRITE_TC({.name = "LEN QP still in RTS 34t", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x4A6,
+                  .rqmsn = 0, .msn = 4, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0x107000, .r_key = RKEY, .dmalen = 64, .immDt = 0, .payload = buildWritePayload(64,0xE4),
+                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x4A6, .exp_ack_msn = 5, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = DRAIN}),
+        WRITE_TC({.name = "UNSUPPORTED 0xC4 out of window 34u", .opcode = 0xC4, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x14A7,
+                  .rqmsn = 0, .msn = 5, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0x108000, .r_key = RKEY, .dmalen = 64, .immDt = 0, .payload = buildWritePayload(64,0xE5),
+                  .exp_accepted = false, .exp_ack = false, .exp_cack_psn = 0, .exp_ack_msn = 0, .exp_syndrome = 0x00, .exp_imm = {}, .exp_sacks = 0, .after_cycles = DRAIN}),
+        WRITE_TC({.name = "LEN bad out of window 34v", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x14A7,
+                  .rqmsn = 0, .msn = 5, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0x109000, .r_key = RKEY, .dmalen = 65, .immDt = 0, .payload = buildWritePayload(64,0xE6),
+                  .exp_accepted = false, .exp_ack = false, .exp_cack_psn = 0, .exp_ack_msn = 0, .exp_syndrome = 0x00, .exp_imm = {}, .exp_sacks = 0, .after_cycles = DRAIN}),
+        WRITE_TC({.name = "LEN QP still in RTS 34w", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x4A7,
+                  .rqmsn = 0, .msn = 5, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0x10A000, .r_key = RKEY, .dmalen = 64, .immDt = 0, .payload = buildWritePayload(64,0xE7),
+                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x4A7, .exp_ack_msn = 6, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = DRAIN}),
+        // a length error in front of a received packet: the NAK carries its own PSN and the MSN of the last completed message,
+        // cack does not move and the packet ahead of it is not completed
+        WRITE_TC({.name = "LEN in order 34x", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x4B0,
+                  .rqmsn = 0, .msn = 0, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0x10B000, .r_key = RKEY, .dmalen = 64, .immDt = 0, .payload = buildWritePayload(64,0xE8),
+                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x4B0, .exp_ack_msn = 1, .exp_syndrome = 0x00, .exp_imm = {}, .reconnect = true, .after_cycles = DRAIN}),
+        WRITE_TC({.name = "LEN ahead, no a 34y", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 0, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x4B2,
+                  .rqmsn = 0, .msn = 2, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0x10C000, .r_key = RKEY, .dmalen = 64, .immDt = 0, .payload = buildWritePayload(64,0xE9),
+                  .exp_accepted = true, .exp_ack = false, .exp_cack_psn = 0, .exp_ack_msn = 0, .exp_syndrome = 0x00, .exp_imm = {}, .exp_sacks = 0, .after_cycles = DRAIN}),
+        WRITE_TC({.name = "LEN closes hole 34z", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x4B1,
+                  .rqmsn = 0, .msn = 1, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0x10D000, .r_key = RKEY, .dmalen = 65, .immDt = 0, .payload = buildWritePayload(64,0xEA),
+                  .exp_accepted = false, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x4B1, .exp_ack_msn = 1, .exp_syndrome = 0x61, .exp_imm = {}, .ce = true, .exp_sacks = 0, .after_cycles = DRAIN}),
+        WRITE_TC({.name = "QP IN ERROR 34zz", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x4B3,
+                  .rqmsn = 0, .msn = 2, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0x10E000, .r_key = RKEY, .dmalen = 64, .immDt = 0, .payload = buildWritePayload(64,0xEB),
+                  .exp_accepted = false, .exp_ack = false, .exp_cack_psn = 0, .exp_ack_msn = 0, .exp_syndrome = 0x00, .exp_imm = {}, .exp_sacks = 0, .after_cycles = DRAIN}),
+        // the LAST must carry exactly what the DMA length leaves after the PMTU packets, ((dmalen - 1) mod PMTU) + 1, and a
+        // multi-packet message needs dmalen > PMTU (Table 6-14 2, note 3). 35a: 2 PMTU + 100 announced, a LAST of 50: NAK, nothing written.
+        // 35c: a FIRST whose DMA length is exactly PMTU (it should be an ONLY): NAK. 35e-g: FIRST, MIDDLE, LAST of 2 PMTU + 100 accepted
+        WRITE_TC({.name = "LEN LAST < remainder 35a", .opcode = MRC_RDMA_WRITE_LAST, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x502,
+                  .rqmsn = 0, .msn = 0, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0x110000+2*PMTU, .r_key = RKEY, .dmalen = 2*PMTU+100, .immDt = 0, .payload = buildWritePayload(50,0xF1),
+                  .exp_accepted = false, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x502, .exp_ack_msn = 0, .exp_syndrome = 0x61, .exp_imm = {}, .reconnect = true, .exp_sacks = 0, .after_cycles = DRAIN}),
+        WRITE_TC({.name = "QP IN ERROR 35b", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x503,
+                  .rqmsn = 0, .msn = 0, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0x113000, .r_key = RKEY, .dmalen = 64, .immDt = 0, .payload = buildWritePayload(64,0xF2),
+                  .exp_accepted = false, .exp_ack = false, .exp_cack_psn = 0, .exp_ack_msn = 0, .exp_syndrome = 0x00, .exp_imm = {}, .exp_sacks = 0, .after_cycles = DRAIN}),
+        WRITE_TC({.name = "LEN FIRST dmalen = PMTU 35c", .opcode = MRC_RDMA_WRITE_FIRST, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x510,
+                  .rqmsn = 0, .msn = 0, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0x114000, .r_key = RKEY, .dmalen = PMTU, .immDt = 0, .payload = buildWritePayload(PMTU,0xF3),
+                  .exp_accepted = false, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x510, .exp_ack_msn = 0, .exp_syndrome = 0x61, .exp_imm = {}, .reconnect = true, .exp_sacks = 0, .after_cycles = DRAIN}),
+        WRITE_TC({.name = "LEN LAST > remainder 35d", .opcode = MRC_RDMA_WRITE_LAST, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x521,
+                  .rqmsn = 0, .msn = 0, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0x116000+PMTU, .r_key = RKEY, .dmalen = PMTU+100, .immDt = 0, .payload = buildWritePayload(200,0xF4),
+                  .exp_accepted = false, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x521, .exp_ack_msn = 0, .exp_syndrome = 0x61, .exp_imm = {}, .reconnect = true, .exp_sacks = 0, .after_cycles = DRAIN}),
+        WRITE_TC({.name = "LEN FIRST 35e", .opcode = MRC_RDMA_WRITE_FIRST, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x530,
+                  .rqmsn = 0, .msn = 0, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0x118000, .r_key = RKEY, .dmalen = 2*PMTU+100, .immDt = 0, .payload = buildWritePayload(PMTU,0xF5),
+                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x530, .exp_ack_msn = 0, .exp_syndrome = 0x00, .exp_imm = {}, .reconnect = true, .after_cycles = DRAIN}),
+        WRITE_TC({.name = "LEN MIDDLE 35f", .opcode = MRC_RDMA_WRITE_MIDDLE, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x531,
+                  .rqmsn = 0, .msn = 0, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0x118000+PMTU, .r_key = RKEY, .dmalen = 2*PMTU+100, .immDt = 0, .payload = buildWritePayload(PMTU,0xF6),
+                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x531, .exp_ack_msn = 0, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = DRAIN}),
+        WRITE_TC({.name = "LEN LAST = remainder 35g", .opcode = MRC_RDMA_WRITE_LAST, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x532,
+                  .rqmsn = 0, .msn = 0, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0x118000+2*PMTU, .r_key = RKEY, .dmalen = 2*PMTU+100, .immDt = 0, .payload = buildWritePayload(100,0xF7),
+                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x532, .exp_ack_msn = 1, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = DRAIN}),
         // RESPONDER SIDE
     };
 }

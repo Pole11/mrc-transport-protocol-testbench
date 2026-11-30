@@ -16,7 +16,8 @@
 // it receives:
 // 1. metadata          (op_code, partition_key, dest_qp, psn, validPSN, numPkg, ar = BTH.a, rtx, ts)
 // 2. udpInfoIn         (length, entropy, ecn of the request)
-// 3. exhMetaFifo       (numPkg, rqmsn: METH RQMSN, checked against the head on WriteIMMs, txTimestamp: TSETH, reflected in the SACK)
+// 3. exhMetaFifo       (numPkg, rqmsn: METH RQMSN, checked against the head on WriteIMMs, txTimestamp: TSETH, reflected in the SACK,
+//                       dmaLen: RETH DMA length, checked against the payload, Table 6-14 length errors)
 // 4. probeIn           (qpn, probeId, entropy, txTimestamp): Reliability Probes, answered with a SACK pr = 1
 // 5. stateTable_rsp    (epsn, bitmap, lastmap, immmap, prevAr, maxRcvPsn, lowestUnsackedPsn, rcvdBytes, sackTriggerCnt, rqmsn = head, recvs)
 // it outputs:
@@ -48,6 +49,8 @@ namespace
         bool ecn;           // input: udpInfoIn.ecn (IP ECN = CE)
         uint16_t udp_len;   // input: udpInfoIn.length
         uint16_t rqmsn; // input: exhMetaFifo, METH RQMSN (only checked on WriteIMMs)
+        uint8_t pad;        // input: ibhMeta.padCnt (BTH PadCnt), pad bytes between payload and ICRC
+        int64_t dma_len = -1; // input: exhMetaFifo, RETH DMA length. -1 = a legal one: the payload for ONLY, PMTU + payload for LAST, 1 MB for FIRST / MIDDLE
 
         // input: state of dest_qp in the state table, written before the packet (like a QP setup) if preload
         bool preload;
@@ -59,6 +62,7 @@ namespace
         uint16_t head; // RQMSN of the oldest WriteIMM not completed, 0 = 1 like after a QP setup
         uint16_t recvs; // resp_recvs_posted: receive WQEs posted on the QP since setup, one is consumed by every WriteIMM completion
         uint16_t used;  // resp_recvs_used: receive WQEs consumed since setup (16-bit counters, available = recvs - used modulo 2^16)
+        uint16_t trig;  // sack_trigger_cnt
         // input: receive WQEs posted before the packet, also without preload (qp_interface: resp_recvs_posted += post)
         uint16_t post;
 
@@ -165,6 +169,7 @@ namespace
                     entry.sackTriggerCnt    = req.sackTriggerCnt;
                     entry.rqmsn = req.rqmsn;
                     entry.recvsUsed = req.recvsUsed; // written like state_table does, recvsPosted is not touched by RX
+                    if (req.error) entry.valid = false; // state_table moves the QP to ERROR: its packets are dropped from now on
                     writes.push_back(req);
                 } else {
                     stateTable_rsp.write(entry);
@@ -176,7 +181,28 @@ namespace
 
     ibhMeta buildIbhMeta(const IbhFsmTestCase& testCase)
     {
-        return ibhMeta(testCase.op_code, testCase.partition_key, testCase.dest_qp, testCase.psn, true, testCase.ar, testCase.rtx, testCase.ts);
+        ibhMeta m(testCase.op_code, testCase.partition_key, testCase.dest_qp, testCase.psn, true, testCase.ar, testCase.rtx, testCase.ts);
+        m.padCnt = testCase.pad;
+        return m;
+    }
+
+    // UDP + BTH + METH + [TSETH] + RETH + [ImmDt] + ICRC (Table 6-2): what the requestor puts around the payload
+    int headerBytes(const IbhFsmTestCase& tc)
+    {
+        const bool imm = tc.op_code == MRC_RDMA_WRITE_ONLY_IMM || tc.op_code == MRC_RDMA_WRITE_LAST_IMM;
+        return 8 + 12 + 4 + (tc.ts ? 4 : 0) + 16 + (imm ? 4 : 0) + 4;
+    }
+
+    // RETH DMA length of the row: the one given, or the one a correct requestor sends (the whole message, Table 6-5)
+    uint32_t rowDmaLen(const IbhFsmTestCase& tc)
+    {
+        if (tc.dma_len >= 0) return (uint32_t) tc.dma_len;
+        const bool only = tc.op_code == MRC_RDMA_WRITE_ONLY || tc.op_code == MRC_RDMA_WRITE_ONLY_IMM;
+        const int payload = (int) tc.udp_len - headerBytes(tc) - tc.pad;
+        const bool last = tc.op_code == MRC_RDMA_WRITE_LAST || tc.op_code == MRC_RDMA_WRITE_LAST_IMM;
+        if (only) return (uint32_t) std::max(payload, 0);
+        if (last) return PMTU + (uint32_t) std::max(payload, 0); // a FIRST of PMTU, then this LAST: it carries what is left
+        return 0x100000u;                                        // FIRST / MIDDLE of a 1 MB message
     }
 
     rxStateRsp buildRxStateRsp(const IbhFsmTestCase& testCase)
@@ -192,7 +218,7 @@ namespace
             if (testCase.bitmap[i]) state.maxRcvPsn = testCase.epsn + i;
         state.lowestUnsackedPsn = testCase.epsn - 1;
         state.rcvdBytes         = 0;
-        state.sackTriggerCnt    = 0;
+        state.sackTriggerCnt    = testCase.trig;
         state.valid             = true;
         state.rqmsn = testCase.head ? testCase.head : 1;
         state.recvsPosted = testCase.recvs;
@@ -363,32 +389,33 @@ namespace
         {.name = "IBH FSM 03 ahead +3 LAST a", .op_code = MRC_RDMA_WRITE_LAST, .partition_key = 0xFFFF, .dest_qp = 1, .psn = 0x105, .ar = true, .udp_len = 1080,
          .exp_write = true, .exp_epsn = 0x102, .exp_bitmap = BIT(3), .exp_lastmap = BIT(3), .exp_prevAr = true, .exp_maxRcvPsn = 0x105, .exp_lowestUnsackedPsn = 0x141, .exp_rcvdBytes = 3360,
          .exp_metaOut = true, .exp_msnInc = 0, .exp_sackReq = true, .exp_cack = 0x101, .exp_oooCount = 1},
-        {.name = "IBH FSM 04 ahead +1 FIRST", .op_code = MRC_RDMA_WRITE_FIRST, .partition_key = 0xFFFF, .dest_qp = 1, .psn = 0x103, .udp_len = 1080,
-         .exp_write = true, .exp_epsn = 0x102, .exp_bitmap = BIT(1)|BIT(3), .exp_lastmap = BIT(3), .exp_prevAr = true, .exp_maxRcvPsn = 0x105, .exp_lowestUnsackedPsn = 0x103, .exp_rcvdBytes = 4480, .exp_sackTriggerCnt = 1036,
+        {.name = "IBH FSM 04 ahead +1 FIRST", .op_code = MRC_RDMA_WRITE_FIRST, .partition_key = 0xFFFF, .dest_qp = 1, .psn = 0x103, .udp_len = 4140,
+         .exp_write = true, .exp_epsn = 0x102, .exp_bitmap = BIT(1)|BIT(3), .exp_lastmap = BIT(3), .exp_prevAr = true, .exp_maxRcvPsn = 0x105, .exp_lowestUnsackedPsn = 0x103, .exp_rcvdBytes = 7540, .exp_sackTriggerCnt = 4096,
          .exp_metaOut = true, .exp_msnInc = 0, .exp_cack = 0x101, .exp_oooCount = 2},
-        {.name = "IBH FSM 05 ahead +2 MIDDLE", .op_code = MRC_RDMA_WRITE_MIDDLE, .partition_key = 0xFFFF, .dest_qp = 1, .psn = 0x104, .udp_len = 1080,
-         .exp_write = true, .exp_epsn = 0x102, .exp_bitmap = BIT(1)|BIT(2)|BIT(3), .exp_lastmap = BIT(3), .exp_prevAr = true, .exp_maxRcvPsn = 0x105, .exp_lowestUnsackedPsn = 0x103, .exp_rcvdBytes = 5600, .exp_sackTriggerCnt = 2072,
+        {.name = "IBH FSM 05 ahead +2 MIDDLE", .op_code = MRC_RDMA_WRITE_MIDDLE, .partition_key = 0xFFFF, .dest_qp = 1, .psn = 0x104, .udp_len = 4140,
+         .exp_write = true, .exp_epsn = 0x102, .exp_bitmap = BIT(1)|BIT(2)|BIT(3), .exp_lastmap = BIT(3), .exp_prevAr = true, .exp_maxRcvPsn = 0x105, .exp_lowestUnsackedPsn = 0x103, .exp_rcvdBytes = 11720, .exp_sackTriggerCnt = 8192,
          .exp_metaOut = true, .exp_msnInc = 0, .exp_cack = 0x101, .exp_oooCount = 3},
+        // a duplicate is not length checked: 06 is a 1036 byte MIDDLE (not PMTU) and is still acknowledged as a duplicate
         {.name = "IBH FSM 06 duplicate in window", .op_code = MRC_RDMA_WRITE_MIDDLE, .partition_key = 0xFFFF, .dest_qp = 1, .psn = 0x104, .ar = true, .udp_len = 1080,
-         .exp_write = true, .exp_epsn = 0x102, .exp_bitmap = BIT(1)|BIT(2)|BIT(3), .exp_lastmap = BIT(3), .exp_prevAr = true, .exp_maxRcvPsn = 0x105, .exp_lowestUnsackedPsn = 0x141, .exp_rcvdBytes = 6720,
+         .exp_write = true, .exp_epsn = 0x102, .exp_bitmap = BIT(1)|BIT(2)|BIT(3), .exp_lastmap = BIT(3), .exp_prevAr = true, .exp_maxRcvPsn = 0x105, .exp_lowestUnsackedPsn = 0x141, .exp_rcvdBytes = 12840,
          .exp_oooCount = 3,
          .exp_event = true, .exp_event_psn = 0x101, .exp_drop = true, .exp_ackOnly = true, .exp_regInvalidPsnDropCount = 1},
         {.name = "IBH FSM 07 hole filled", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 1, .psn = 0x102, .udp_len = 1080,
-         .exp_write = true, .exp_epsn = 0x106, .exp_maxRcvPsn = 0x105, .exp_lowestUnsackedPsn = 0x145, .exp_rcvdBytes = 7840,
+         .exp_write = true, .exp_epsn = 0x106, .exp_maxRcvPsn = 0x105, .exp_lowestUnsackedPsn = 0x145, .exp_rcvdBytes = 13960,
          .exp_metaOut = true, .exp_msnInc = 2, .exp_sackReq = true, .exp_ackReq = true, .exp_cack = 0x105,
          .exp_regInvalidPsnDropCount = 1},
         {.name = "IBH FSM 08 behind by 1", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 1, .psn = 0x105, .ar = true, .udp_len = 1080,
-         .exp_write = true, .exp_epsn = 0x106, .exp_maxRcvPsn = 0x105, .exp_lowestUnsackedPsn = 0x145, .exp_rcvdBytes = 8960,
+         .exp_write = true, .exp_epsn = 0x106, .exp_maxRcvPsn = 0x105, .exp_lowestUnsackedPsn = 0x145, .exp_rcvdBytes = 15080,
          .exp_event = true, .exp_event_psn = 0x105, .exp_drop = true, .exp_ackOnly = true, .exp_regInvalidPsnDropCount = 2},
         {.name = "IBH FSM 09 far behind", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 1, .psn = 0x6, .ar = true, .udp_len = 1080,
-         .exp_write = true, .exp_epsn = 0x106, .exp_maxRcvPsn = 0x105, .exp_lowestUnsackedPsn = 0x145, .exp_rcvdBytes = 10080,
+         .exp_write = true, .exp_epsn = 0x106, .exp_maxRcvPsn = 0x105, .exp_lowestUnsackedPsn = 0x145, .exp_rcvdBytes = 16200,
          .exp_event = true, .exp_event_psn = 0x105, .exp_drop = true, .exp_ackOnly = true, .exp_regInvalidPsnDropCount = 3},
         {.name = "IBH FSM 10 epsn + 128", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 1, .psn = 0x186, .ar = true, .udp_len = 1080,
          .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 4},
         {.name = "IBH FSM 11 far ahead", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 1, .psn = 0x500000, .ar = true, .udp_len = 1080,
          .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 5},
         {.name = "IBH FSM 12 epsn + 127 ONLY a", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 1, .psn = 0x185, .ar = true, .udp_len = 1080,
-         .exp_write = true, .exp_epsn = 0x106, .exp_bitmap = BIT(127), .exp_lastmap = BIT(127), .exp_prevAr = true, .exp_maxRcvPsn = 0x185, .exp_lowestUnsackedPsn = 0x185, .exp_rcvdBytes = 11200,
+         .exp_write = true, .exp_epsn = 0x106, .exp_bitmap = BIT(127), .exp_lastmap = BIT(127), .exp_prevAr = true, .exp_maxRcvPsn = 0x185, .exp_lowestUnsackedPsn = 0x185, .exp_rcvdBytes = 17320,
          .exp_metaOut = true, .exp_msnInc = 0, .exp_sackReq = true, .exp_cack = 0x105, .exp_sackOffset = 64, .exp_oooCount = 1,
          .exp_regInvalidPsnDropCount = 5},
         {.name = "IBH FSM 13 QP2 ONLY a", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 2, .psn = 0x200, .ar = true, .udp_len = 1080,
@@ -405,11 +432,11 @@ namespace
          .exp_metaOut = true, .exp_msnInc = 1, .exp_immInc = 1, .exp_cack = 0x202,
          .exp_regInvalidPsnDropCount = 5},
         {.name = "IBH FSM 16 QP1 again", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 1, .psn = 0x106, .ar = true, .udp_len = 1080,
-         .exp_write = true, .exp_epsn = 0x107, .exp_bitmap = BIT(126), .exp_lastmap = BIT(126), .exp_prevAr = true, .exp_maxRcvPsn = 0x185, .exp_lowestUnsackedPsn = 0x185, .exp_rcvdBytes = 12320,
+         .exp_write = true, .exp_epsn = 0x107, .exp_bitmap = BIT(126), .exp_lastmap = BIT(126), .exp_prevAr = true, .exp_maxRcvPsn = 0x185, .exp_lowestUnsackedPsn = 0x185, .exp_rcvdBytes = 18440,
          .exp_metaOut = true, .exp_msnInc = 1, .exp_sackReq = true, .exp_ackReq = true, .exp_cack = 0x106, .exp_sackOffset = 63, .exp_oooCount = 1,
          .exp_regInvalidPsnDropCount = 5},
         {.name = "IBH FSM 17 QP1 AR still pending", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 1, .psn = 0x107, .udp_len = 1080,
-         .exp_write = true, .exp_epsn = 0x108, .exp_bitmap = BIT(125), .exp_lastmap = BIT(125), .exp_prevAr = true, .exp_maxRcvPsn = 0x185, .exp_lowestUnsackedPsn = 0x185, .exp_rcvdBytes = 13440, .exp_sackTriggerCnt = 1036,
+         .exp_write = true, .exp_epsn = 0x108, .exp_bitmap = BIT(125), .exp_lastmap = BIT(125), .exp_prevAr = true, .exp_maxRcvPsn = 0x185, .exp_lowestUnsackedPsn = 0x185, .exp_rcvdBytes = 19560, .exp_sackTriggerCnt = 1036,
          .exp_metaOut = true, .exp_msnInc = 1, .exp_cack = 0x107, .exp_oooCount = 1,
          .exp_regInvalidPsnDropCount = 5},
         {.name = "IBH FSM 18 wrap +2", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 3, .psn = 0x0, .udp_len = 1080,
@@ -443,16 +470,16 @@ namespace
          .exp_write = true, .exp_epsn = 0x501, .exp_maxRcvPsn = 0x500, .exp_lowestUnsackedPsn = 0x500, .exp_rcvdBytes = 140, .exp_sackTriggerCnt = 1024,
          .exp_metaOut = true, .exp_msnInc = 1, .exp_cack = 0x500,
          .exp_regInvalidPsnDropCount = 6},
-        {.name = "IBH FSM 25 large pkt", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 5, .psn = 0x501, .udp_len = 9000,
-         .exp_write = true, .exp_epsn = 0x502, .exp_maxRcvPsn = 0x501, .exp_lowestUnsackedPsn = 0x501, .exp_rcvdBytes = 9180, .exp_sackTriggerCnt = 9980,
+        {.name = "IBH FSM 25 PMTU pkt counts payload", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 5, .psn = 0x501, .udp_len = 4140,
+         .exp_write = true, .exp_epsn = 0x502, .exp_maxRcvPsn = 0x501, .exp_lowestUnsackedPsn = 0x501, .exp_rcvdBytes = 4320, .exp_sackTriggerCnt = 5120,
          .exp_metaOut = true, .exp_msnInc = 1, .exp_cack = 0x501,
          .exp_regInvalidPsnDropCount = 6},
-        {.name = "IBH FSM 26 trigger cnt > thr", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 5, .psn = 0x502, .udp_len = 8000,
-         .exp_write = true, .exp_epsn = 0x503, .exp_maxRcvPsn = 0x502, .exp_lowestUnsackedPsn = 0x542, .exp_rcvdBytes = 17220,
-         .exp_metaOut = true, .exp_msnInc = 1, .exp_sackReq = true, .exp_cack = 0x502,
+        {.name = "IBH FSM 26 PMTU pkt, cnt below thr", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 5, .psn = 0x502, .udp_len = 4140,
+         .exp_write = true, .exp_epsn = 0x503, .exp_maxRcvPsn = 0x502, .exp_lowestUnsackedPsn = 0x502, .exp_rcvdBytes = 8500, .exp_sackTriggerCnt = 9216,
+         .exp_metaOut = true, .exp_msnInc = 1, .exp_cack = 0x502,
          .exp_regInvalidPsnDropCount = 6},
         {.name = "IBH FSM 27 rtx triggers SACK", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 5, .psn = 0x503, .rtx = true, .udp_len = 1080,
-         .exp_write = true, .exp_epsn = 0x504, .exp_maxRcvPsn = 0x503, .exp_lowestUnsackedPsn = 0x543, .exp_rcvdBytes = 18340,
+         .exp_write = true, .exp_epsn = 0x504, .exp_maxRcvPsn = 0x503, .exp_lowestUnsackedPsn = 0x543, .exp_rcvdBytes = 9620,
          .exp_metaOut = true, .exp_msnInc = 1, .exp_sackReq = true, .exp_cack = 0x503,
          .exp_regInvalidPsnDropCount = 6},
         {.name = "IBH FSM 28 +10 no AR", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 6, .psn = 0x60A, .udp_len = 1080,
@@ -481,7 +508,7 @@ namespace
          .exp_sackOffset = 5, .exp_oooCount = 4,
          .exp_event = true, .exp_event_psn = 0x600, .exp_drop = true, .exp_ackOnly = true, .exp_regInvalidPsnDropCount = 7},
         {.name = "IBH FSM 34 TSETH is not payload", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 5, .psn = 0x504, .ts = true, .udp_len = 1080,
-         .exp_write = true, .exp_epsn = 0x505, .exp_maxRcvPsn = 0x504, .exp_lowestUnsackedPsn = 0x543, .exp_rcvdBytes = 19460, .exp_sackTriggerCnt = 1032,
+         .exp_write = true, .exp_epsn = 0x505, .exp_maxRcvPsn = 0x504, .exp_lowestUnsackedPsn = 0x543, .exp_rcvdBytes = 10740, .exp_sackTriggerCnt = 1032,
          .exp_metaOut = true, .exp_msnInc = 1, .exp_cack = 0x504,
          .exp_regInvalidPsnDropCount = 7},
         // two WriteIMMs ahead of a hole are marked in immmap but not completed; the FIRST that closes the hole completes both
@@ -494,8 +521,8 @@ namespace
          .exp_write = true, .exp_epsn = 0x700, .exp_bitmap = BIT(1)|BIT(2), .exp_lastmap = BIT(1)|BIT(2), .exp_immmap = BIT(1)|BIT(2), .exp_maxRcvPsn = 0x702, .exp_lowestUnsackedPsn = 0x6FF, .exp_rcvdBytes = 2240, .exp_sackTriggerCnt = 2064, .exp_rqmsn = 1,
          .exp_metaOut = true, .exp_msnInc = 0, .exp_cack = 0x6FF, .exp_oooCount = 2,
          .exp_regInvalidPsnDropCount = 7},
-        {.name = "IBH FSM 37 +0 FIRST closes hole", .op_code = MRC_RDMA_WRITE_FIRST, .partition_key = 0xFFFF, .dest_qp = 7, .psn = 0x700, .udp_len = 1080,
-         .exp_write = true, .exp_epsn = 0x703, .exp_maxRcvPsn = 0x702, .exp_lowestUnsackedPsn = 0x702, .exp_rcvdBytes = 3360, .exp_sackTriggerCnt = 3100, .exp_rqmsn = 3, .exp_recvsUsed = 2,
+        {.name = "IBH FSM 37 +0 FIRST closes hole", .op_code = MRC_RDMA_WRITE_FIRST, .partition_key = 0xFFFF, .dest_qp = 7, .psn = 0x700, .udp_len = 4140,
+         .exp_write = true, .exp_epsn = 0x703, .exp_maxRcvPsn = 0x702, .exp_lowestUnsackedPsn = 0x702, .exp_rcvdBytes = 6420, .exp_sackTriggerCnt = 6160, .exp_rqmsn = 3, .exp_recvsUsed = 2,
          .exp_metaOut = true, .exp_msnInc = 2, .exp_immInc = 2, .exp_cack = 0x702,
          .exp_regInvalidPsnDropCount = 7},
         // max_wimm_inflight (MRC_MAX_WIMM = 32): a WriteIMM fits only with RQMSN head .. head + 31 (6.3.3). Beyond it: NAK Invalid Request
@@ -579,6 +606,208 @@ namespace
          .exp_write = true, .exp_epsn = 0xE00, .exp_bitmap = BIT(1)|BIT(2)|BIT(0x50), .exp_lastmap = BIT(1)|BIT(2)|BIT(0x50), .exp_prevAr = true, .exp_maxRcvPsn = 0xE50, .exp_lowestUnsackedPsn = 0xE50, .exp_rcvdBytes = 3360,
          .exp_metaOut = true, .exp_msnInc = 0, .exp_sackReq = true, .exp_cack = 0xDFF, .exp_sackOffset = 0x11, .exp_oooCount = 3,
          .exp_regInvalidPsnDropCount = 8},
+        // ECN CE on QP 13 (after row 51: epsn 0xD01, lowest 0xD40). CE is a trigger of its own and sets m = SKIP on whatever SACK
+        // the packet sends: a duplicate, a packet ahead of a hole, a packet that also has a / rtx
+        {.name = "IBH FSM 55 ECN duplicate m=1", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 13, .psn = 0xD00, .ecn = true, .udp_len = 1080,
+         .exp_write = true, .exp_epsn = 0xD01, .exp_maxRcvPsn = 0xD00, .exp_lowestUnsackedPsn = 0xD40, .exp_rcvdBytes = 2240,
+         .exp_event = true, .exp_event_psn = 0xD00, .exp_drop = true, .exp_ackOnly = true, .exp_regInvalidPsnDropCount = 9},
+        {.name = "IBH FSM 56 ECN +2 ahead of hole", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 13, .psn = 0xD03, .ecn = true, .udp_len = 1080,
+         .exp_write = true, .exp_epsn = 0xD01, .exp_bitmap = BIT(2), .exp_lastmap = BIT(2), .exp_maxRcvPsn = 0xD03, .exp_lowestUnsackedPsn = 0xD40, .exp_rcvdBytes = 3360,
+         .exp_metaOut = true, .exp_msnInc = 0, .exp_sackReq = true, .exp_cack = 0xD00, .exp_oooCount = 1,
+         .exp_regInvalidPsnDropCount = 9},
+        {.name = "IBH FSM 57 ECN + a + rtx", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 13, .psn = 0xD01, .ar = true, .rtx = true, .ecn = true, .udp_len = 1080,
+         .exp_write = true, .exp_epsn = 0xD02, .exp_bitmap = BIT(1), .exp_lastmap = BIT(1), .exp_prevAr = true, .exp_maxRcvPsn = 0xD03, .exp_lowestUnsackedPsn = 0xD41, .exp_rcvdBytes = 4480,
+         .exp_metaOut = true, .exp_msnInc = 1, .exp_sackReq = true, .exp_ackReq = true, .exp_cack = 0xD01, .exp_oooCount = 1,
+         .exp_regInvalidPsnDropCount = 9},
+        // CE (and a) on packets dropped without touching the state: no SACK. 59 has an old PSN: with a new one it is NAKed (row 87)
+        {.name = "IBH FSM 58 ECN out of window", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 13, .psn = 0xD82, .ar = true, .ecn = true, .udp_len = 1080,
+         .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 10},
+        {.name = "IBH FSM 59 ECN unsupported opcode, old PSN", .op_code = MRC_EP_REQ, .partition_key = 0xFFFF, .dest_qp = 13, .psn = 0xD00, .ar = true, .ecn = true, .udp_len = 1080,
+         .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 10},
+        {.name = "IBH FSM 60 ECN 24-bit QPN aliasing QP 13", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 0x01000D, .psn = 0xD02, .ar = true, .ecn = true, .udp_len = 1080,
+         .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 10},
+        // 58-60 left QP 13 alone (rcvd_bytes 4480 + 1120): 0xD02 closes the hole up to max_rcv_psn with the AR of 57 pending
+        {.name = "IBH FSM 61 QP 13 untouched, AR done", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 13, .psn = 0xD02, .udp_len = 1080,
+         .exp_write = true, .exp_epsn = 0xD04, .exp_maxRcvPsn = 0xD03, .exp_lowestUnsackedPsn = 0xD43, .exp_rcvdBytes = 5600,
+         .exp_metaOut = true, .exp_msnInc = 2, .exp_sackReq = true, .exp_ackReq = true, .exp_cack = 0xD03,
+         .exp_regInvalidPsnDropCount = 10},
+        // CE and a on a WriteIMM dropped for no receive WQE: NAK Remote Operational Error, the SACK is dropped with the packet
+        {.name = "IBH FSM 62 ECN + a, no recv", .op_code = MRC_RDMA_WRITE_ONLY_IMM, .partition_key = 0xFFFF, .dest_qp = 15, .psn = 0xF00, .ar = true, .ecn = true, .udp_len = 1080, .rqmsn = 1,
+         .preload = true, .epsn = 0xF00,
+         .exp_write = true, .exp_epsn = 0xF01, .exp_maxRcvPsn = 0xF00, .exp_lowestUnsackedPsn = 0xF00, .exp_rcvdBytes = 1120, .exp_sackTriggerCnt = 1032, .exp_rqmsn = 2, .exp_error = true, .exp_recvsUsed = 0,
+         .exp_event = true, .exp_event_psn = 0xF00, .exp_nak = AETH_NAK_REMOTE_OP_ERR, .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 10},
+        // sack_trigger_cnt > MRC_SACK_GEN_THRESHOLD is strict: 12288 + a PMTU payload = exactly 16384 sends nothing, the next packet does
+        {.name = "IBH FSM 63 trigger cnt == thr", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 17, .psn = 0x1100, .udp_len = 4140,
+         .preload = true, .epsn = 0x1100, .trig = MRC_SACK_GEN_THRESHOLD - 4096,
+         .exp_write = true, .exp_epsn = 0x1101, .exp_maxRcvPsn = 0x1100, .exp_lowestUnsackedPsn = 0x1100, .exp_rcvdBytes = 4180, .exp_sackTriggerCnt = MRC_SACK_GEN_THRESHOLD,
+         .exp_metaOut = true, .exp_msnInc = 1, .exp_cack = 0x1100,
+         .exp_regInvalidPsnDropCount = 10},
+        {.name = "IBH FSM 64 trigger cnt thr + 1024", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 17, .psn = 0x1101, .udp_len = 100,
+         .exp_write = true, .exp_epsn = 0x1102, .exp_maxRcvPsn = 0x1101, .exp_lowestUnsackedPsn = 0x1141, .exp_rcvdBytes = 4320,
+         .exp_metaOut = true, .exp_msnInc = 1, .exp_sackReq = true, .exp_cack = 0x1101,
+         .exp_regInvalidPsnDropCount = 10},
+        // Length errors (Table 6-14 2 and 3, "Same as RC"), only on a new PSN: NAK Invalid Request with the packet PSN, packet dropped,
+        // no metaOut and no SACK (even with a and CE), QP to ERROR. The QP state is written back as it was (counters apart) with error.
+        // payload = UDP length - headers (Table 6-2: UDP 8, BTH 12, METH 4, [TSETH 4], RETH 16, [ImmDt 4], ICRC 4) - BTH PadCnt
+        // 2) ONLY must carry exactly the DMA length (the whole message, Table 6-5), any other packet at most the DMA length
+        // 3) a: 0 <= ONLY <= PMTU, b: FIRST, MIDDLE == PMTU, c: 1 <= LAST <= PMTU
+        {.name = "IBH FSM 65 ONLY < dmaLen, a + CE", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 22, .psn = 0x1600, .ar = true, .ecn = true, .udp_len = 1080, .dma_len = 1037,
+         .preload = true, .epsn = 0x1600,
+         .exp_write = true, .exp_epsn = 0x1600, .exp_maxRcvPsn = 0x15FF, .exp_lowestUnsackedPsn = 0x15FF, .exp_rcvdBytes = 1120, .exp_sackTriggerCnt = 1036, .exp_rqmsn = 1, .exp_error = true,
+         .exp_event = true, .exp_event_psn = 0x1600, .exp_nak = AETH_NAK_INVALID_REQ, .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 10},
+        // QP 22 is in ERROR now: a correct packet is dropped silently, nothing is written
+        {.name = "IBH FSM 66 QP in ERROR drops", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 22, .psn = 0x1600, .ar = true, .udp_len = 1080,
+         .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 10},
+        {.name = "IBH FSM 67 ONLY > dmaLen", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 23, .psn = 0x1700, .udp_len = 1080, .dma_len = 1035,
+         .preload = true, .epsn = 0x1700,
+         .exp_write = true, .exp_epsn = 0x1700, .exp_maxRcvPsn = 0x16FF, .exp_lowestUnsackedPsn = 0x16FF, .exp_rcvdBytes = 1120, .exp_sackTriggerCnt = 1036, .exp_rqmsn = 1, .exp_error = true,
+         .exp_event = true, .exp_event_psn = 0x1700, .exp_nak = AETH_NAK_INVALID_REQ, .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 10},
+        {.name = "IBH FSM 68 ONLY = PMTU", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 24, .psn = 0x1800, .udp_len = 4140,
+         .preload = true, .epsn = 0x1800,
+         .exp_write = true, .exp_epsn = 0x1801, .exp_maxRcvPsn = 0x1800, .exp_lowestUnsackedPsn = 0x1800, .exp_rcvdBytes = 4180, .exp_sackTriggerCnt = 4096, .exp_rqmsn = 1,
+         .exp_metaOut = true, .exp_msnInc = 1, .exp_cack = 0x1800,
+         .exp_regInvalidPsnDropCount = 10},
+        {.name = "IBH FSM 69 ONLY > PMTU", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 25, .psn = 0x1900, .udp_len = 4144, .dma_len = 4100,
+         .preload = true, .epsn = 0x1900,
+         .exp_write = true, .exp_epsn = 0x1900, .exp_maxRcvPsn = 0x18FF, .exp_lowestUnsackedPsn = 0x18FF, .exp_rcvdBytes = 4184, .exp_sackTriggerCnt = 4100, .exp_rqmsn = 1, .exp_error = true,
+         .exp_event = true, .exp_event_psn = 0x1900, .exp_nak = AETH_NAK_INVALID_REQ, .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 10},
+        {.name = "IBH FSM 70 ONLY 0 bytes", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 26, .psn = 0x1A00, .udp_len = 44,
+         .preload = true, .epsn = 0x1A00,
+         .exp_write = true, .exp_epsn = 0x1A01, .exp_maxRcvPsn = 0x1A00, .exp_lowestUnsackedPsn = 0x1A00, .exp_rcvdBytes = 84, .exp_sackTriggerCnt = 1024, .exp_rqmsn = 1,
+         .exp_metaOut = true, .exp_msnInc = 1, .exp_cack = 0x1A00,
+         .exp_regInvalidPsnDropCount = 10},
+        {.name = "IBH FSM 71 ONLY 0 bytes, dmaLen 1", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 27, .psn = 0x1B00, .udp_len = 44, .dma_len = 1,
+         .preload = true, .epsn = 0x1B00,
+         .exp_write = true, .exp_epsn = 0x1B00, .exp_maxRcvPsn = 0x1AFF, .exp_lowestUnsackedPsn = 0x1AFF, .exp_rcvdBytes = 84, .exp_sackTriggerCnt = 1024, .exp_rqmsn = 1, .exp_error = true,
+         .exp_event = true, .exp_event_psn = 0x1B00, .exp_nak = AETH_NAK_INVALID_REQ, .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 10},
+        {.name = "IBH FSM 72 FIRST < PMTU", .op_code = MRC_RDMA_WRITE_FIRST, .partition_key = 0xFFFF, .dest_qp = 28, .psn = 0x1C00, .udp_len = 4136,
+         .preload = true, .epsn = 0x1C00,
+         .exp_write = true, .exp_epsn = 0x1C00, .exp_maxRcvPsn = 0x1BFF, .exp_lowestUnsackedPsn = 0x1BFF, .exp_rcvdBytes = 4176, .exp_sackTriggerCnt = 4092, .exp_rqmsn = 1, .exp_error = true,
+         .exp_event = true, .exp_event_psn = 0x1C00, .exp_nak = AETH_NAK_INVALID_REQ, .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 10},
+        {.name = "IBH FSM 73 FIRST = PMTU > dmaLen", .op_code = MRC_RDMA_WRITE_FIRST, .partition_key = 0xFFFF, .dest_qp = 29, .psn = 0x1D00, .udp_len = 4140, .dma_len = 4095,
+         .preload = true, .epsn = 0x1D00,
+         .exp_write = true, .exp_epsn = 0x1D00, .exp_maxRcvPsn = 0x1CFF, .exp_lowestUnsackedPsn = 0x1CFF, .exp_rcvdBytes = 4180, .exp_sackTriggerCnt = 4096, .exp_rqmsn = 1, .exp_error = true,
+         .exp_event = true, .exp_event_psn = 0x1D00, .exp_nak = AETH_NAK_INVALID_REQ, .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 10},
+        {.name = "IBH FSM 74 MIDDLE > PMTU", .op_code = MRC_RDMA_WRITE_MIDDLE, .partition_key = 0xFFFF, .dest_qp = 30, .psn = 0x1E00, .udp_len = 4144,
+         .preload = true, .epsn = 0x1E00,
+         .exp_write = true, .exp_epsn = 0x1E00, .exp_maxRcvPsn = 0x1DFF, .exp_lowestUnsackedPsn = 0x1DFF, .exp_rcvdBytes = 4184, .exp_sackTriggerCnt = 4100, .exp_rqmsn = 1, .exp_error = true,
+         .exp_event = true, .exp_event_psn = 0x1E00, .exp_nak = AETH_NAK_INVALID_REQ, .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 10},
+        {.name = "IBH FSM 75 LAST 0 bytes", .op_code = MRC_RDMA_WRITE_LAST, .partition_key = 0xFFFF, .dest_qp = 31, .psn = 0x1F00, .udp_len = 44,
+         .preload = true, .epsn = 0x1F00,
+         .exp_write = true, .exp_epsn = 0x1F00, .exp_maxRcvPsn = 0x1EFF, .exp_lowestUnsackedPsn = 0x1EFF, .exp_rcvdBytes = 84, .exp_sackTriggerCnt = 1024, .exp_rqmsn = 1, .exp_error = true,
+         .exp_event = true, .exp_event_psn = 0x1F00, .exp_nak = AETH_NAK_INVALID_REQ, .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 10},
+        {.name = "IBH FSM 76 LAST = PMTU", .op_code = MRC_RDMA_WRITE_LAST, .partition_key = 0xFFFF, .dest_qp = 32, .psn = 0x2000, .udp_len = 4140,
+         .preload = true, .epsn = 0x2000,
+         .exp_write = true, .exp_epsn = 0x2001, .exp_maxRcvPsn = 0x2000, .exp_lowestUnsackedPsn = 0x2000, .exp_rcvdBytes = 4180, .exp_sackTriggerCnt = 4096, .exp_rqmsn = 1,
+         .exp_metaOut = true, .exp_msnInc = 1, .exp_cack = 0x2000,
+         .exp_regInvalidPsnDropCount = 10},
+        {.name = "IBH FSM 77 LAST > PMTU", .op_code = MRC_RDMA_WRITE_LAST, .partition_key = 0xFFFF, .dest_qp = 33, .psn = 0x2100, .udp_len = 4144,
+         .preload = true, .epsn = 0x2100,
+         .exp_write = true, .exp_epsn = 0x2100, .exp_maxRcvPsn = 0x20FF, .exp_lowestUnsackedPsn = 0x20FF, .exp_rcvdBytes = 4184, .exp_sackTriggerCnt = 4100, .exp_rqmsn = 1, .exp_error = true,
+         .exp_event = true, .exp_event_psn = 0x2100, .exp_nak = AETH_NAK_INVALID_REQ, .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 10},
+        {.name = "IBH FSM 78 LAST > what dmaLen leaves", .op_code = MRC_RDMA_WRITE_LAST, .partition_key = 0xFFFF, .dest_qp = 34, .psn = 0x2200, .udp_len = 1080, .dma_len = PMTU + 1035,
+         .preload = true, .epsn = 0x2200,
+         .exp_write = true, .exp_epsn = 0x2200, .exp_maxRcvPsn = 0x21FF, .exp_lowestUnsackedPsn = 0x21FF, .exp_rcvdBytes = 1120, .exp_sackTriggerCnt = 1036, .exp_rqmsn = 1, .exp_error = true,
+         .exp_event = true, .exp_event_psn = 0x2200, .exp_nak = AETH_NAK_INVALID_REQ, .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 10},
+        // the ImmDt, the TSETH and the pad bytes are not payload
+        {.name = "IBH FSM 79 ONLY IMM, ImmDt not payload", .op_code = MRC_RDMA_WRITE_ONLY_IMM, .partition_key = 0xFFFF, .dest_qp = 35, .psn = 0x2300, .udp_len = 1080, .rqmsn = 1,
+         .preload = true, .epsn = 0x2300, .recvs = 1,
+         .exp_write = true, .exp_epsn = 0x2301, .exp_maxRcvPsn = 0x2300, .exp_lowestUnsackedPsn = 0x2300, .exp_rcvdBytes = 1120, .exp_sackTriggerCnt = 1032, .exp_rqmsn = 2, .exp_recvsUsed = 1,
+         .exp_metaOut = true, .exp_msnInc = 1, .exp_immInc = 1, .exp_cack = 0x2300,
+         .exp_regInvalidPsnDropCount = 10},
+        {.name = "IBH FSM 80 ONLY IMM, ImmDt counted", .op_code = MRC_RDMA_WRITE_ONLY_IMM, .partition_key = 0xFFFF, .dest_qp = 36, .psn = 0x2400, .udp_len = 1080, .rqmsn = 1, .dma_len = 1036,
+         .preload = true, .epsn = 0x2400, .recvs = 1,
+         .exp_write = true, .exp_epsn = 0x2400, .exp_maxRcvPsn = 0x23FF, .exp_lowestUnsackedPsn = 0x23FF, .exp_rcvdBytes = 1120, .exp_sackTriggerCnt = 1032, .exp_rqmsn = 1, .exp_error = true, .exp_recvsUsed = 0,
+         .exp_event = true, .exp_event_psn = 0x2400, .exp_nak = AETH_NAK_INVALID_REQ, .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 10},
+        {.name = "IBH FSM 81 ONLY TSETH counted", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 37, .psn = 0x2500, .ts = true, .udp_len = 1080, .dma_len = 1036,
+         .preload = true, .epsn = 0x2500,
+         .exp_write = true, .exp_epsn = 0x2500, .exp_maxRcvPsn = 0x24FF, .exp_lowestUnsackedPsn = 0x24FF, .exp_rcvdBytes = 1120, .exp_sackTriggerCnt = 1032, .exp_rqmsn = 1, .exp_error = true,
+         .exp_event = true, .exp_event_psn = 0x2500, .exp_nak = AETH_NAK_INVALID_REQ, .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 10},
+        {.name = "IBH FSM 82 ONLY 45 bytes + 3 pad", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 38, .psn = 0x2600, .udp_len = 92, .pad = 3,
+         .preload = true, .epsn = 0x2600,
+         .exp_write = true, .exp_epsn = 0x2601, .exp_maxRcvPsn = 0x2600, .exp_lowestUnsackedPsn = 0x2600, .exp_rcvdBytes = 132, .exp_sackTriggerCnt = 1024, .exp_rqmsn = 1,
+         .exp_metaOut = true, .exp_msnInc = 1, .exp_cack = 0x2600,
+         .exp_regInvalidPsnDropCount = 10},
+        {.name = "IBH FSM 83 ONLY pad counted", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 39, .psn = 0x2700, .udp_len = 92, .pad = 3, .dma_len = 48,
+         .preload = true, .epsn = 0x2700,
+         .exp_write = true, .exp_epsn = 0x2700, .exp_maxRcvPsn = 0x26FF, .exp_lowestUnsackedPsn = 0x26FF, .exp_rcvdBytes = 132, .exp_sackTriggerCnt = 1024, .exp_rqmsn = 1, .exp_error = true,
+         .exp_event = true, .exp_event_psn = 0x2700, .exp_nak = AETH_NAK_INVALID_REQ, .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 10},
+        {.name = "IBH FSM 84 UDP shorter than headers", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 40, .psn = 0x2800, .udp_len = 40, .dma_len = 0,
+         .preload = true, .epsn = 0x2800,
+         .exp_write = true, .exp_epsn = 0x2800, .exp_maxRcvPsn = 0x27FF, .exp_lowestUnsackedPsn = 0x27FF, .exp_rcvdBytes = 80, .exp_sackTriggerCnt = 1024, .exp_rqmsn = 1, .exp_error = true,
+         .exp_event = true, .exp_event_psn = 0x2800, .exp_nak = AETH_NAK_INVALID_REQ, .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 10},
+        // a length error on an old PSN is a duplicate (ACK epsn - 1 and SACK), out of the window it is dropped silently
+        {.name = "IBH FSM 85 bad length duplicate", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 38, .psn = 0x2600, .udp_len = 92, .dma_len = 45,
+         .exp_write = true, .exp_epsn = 0x2601, .exp_maxRcvPsn = 0x2600, .exp_lowestUnsackedPsn = 0x2640, .exp_rcvdBytes = 264, .exp_rqmsn = 1,
+         .exp_sackOffset = 0, .exp_oooCount = 0,
+         .exp_event = true, .exp_event_psn = 0x2600, .exp_drop = true, .exp_ackOnly = true, .exp_regInvalidPsnDropCount = 11},
+        {.name = "IBH FSM 86 bad length out of window", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 38, .psn = 0x2681, .udp_len = 92, .dma_len = 0,
+         .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 12},
+        // unsupported opcode (Table 6-14 "Same as RC") on a new PSN, in order or ahead: NAK Invalid Request, QP to ERROR, no SACK.
+        // On a PSN out of the window or already received (bit set): dropped silently, nothing written
+        {.name = "IBH FSM 87 unsupported opcode, a + CE", .op_code = (mrcOpCode) 0xC4, .partition_key = 0xFFFF, .dest_qp = 41, .psn = 0x2900, .ar = true, .ecn = true, .udp_len = 1080,
+         .preload = true, .epsn = 0x2900,
+         .exp_write = true, .exp_epsn = 0x2900, .exp_maxRcvPsn = 0x28FF, .exp_lowestUnsackedPsn = 0x28FF, .exp_rcvdBytes = 1120, .exp_sackTriggerCnt = 1036, .exp_rqmsn = 1, .exp_error = true,
+         .exp_event = true, .exp_event_psn = 0x2900, .exp_nak = AETH_NAK_INVALID_REQ, .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 12},
+        {.name = "IBH FSM 88 unsupported opcode ahead", .op_code = (mrcOpCode) 0xC4, .partition_key = 0xFFFF, .dest_qp = 42, .psn = 0x2A05, .udp_len = 1080,
+         .preload = true, .epsn = 0x2A00,
+         .exp_write = true, .exp_epsn = 0x2A00, .exp_maxRcvPsn = 0x29FF, .exp_lowestUnsackedPsn = 0x29FF, .exp_rcvdBytes = 1120, .exp_sackTriggerCnt = 1036, .exp_rqmsn = 1, .exp_error = true,
+         .exp_event = true, .exp_event_psn = 0x2A05, .exp_nak = AETH_NAK_INVALID_REQ, .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 12},
+        {.name = "IBH FSM 89 unsupported opcode out of window", .op_code = (mrcOpCode) 0xC4, .partition_key = 0xFFFF, .dest_qp = 43, .psn = 0x2B80, .udp_len = 1080,
+         .preload = true, .epsn = 0x2B00, .bitmap = BIT(1), .lastmap = BIT(1),
+         .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 12},
+        {.name = "IBH FSM 90 unsupported opcode, PSN received", .op_code = (mrcOpCode) 0xC4, .partition_key = 0xFFFF, .dest_qp = 43, .psn = 0x2B01, .udp_len = 1080,
+         .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 12},
+        // more than one error on the same packet: a single NAK Invalid Request (length first, then the inflight WriteIMM limit, then receives)
+        {.name = "IBH FSM 91 bad length + WriteIMM limit", .op_code = MRC_RDMA_WRITE_ONLY_IMM, .partition_key = 0xFFFF, .dest_qp = 44, .psn = 0x2C00, .udp_len = 1080, .rqmsn = 33, .dma_len = 1,
+         .preload = true, .epsn = 0x2C00, .recvs = 1,
+         .exp_write = true, .exp_epsn = 0x2C00, .exp_maxRcvPsn = 0x2BFF, .exp_lowestUnsackedPsn = 0x2BFF, .exp_rcvdBytes = 1120, .exp_sackTriggerCnt = 1032, .exp_rqmsn = 1, .exp_error = true, .exp_recvsUsed = 0,
+         .exp_event = true, .exp_event_psn = 0x2C00, .exp_nak = AETH_NAK_INVALID_REQ, .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 12},
+        {.name = "IBH FSM 92 bad length + no recv", .op_code = MRC_RDMA_WRITE_ONLY_IMM, .partition_key = 0xFFFF, .dest_qp = 45, .psn = 0x2D00, .udp_len = 1080, .rqmsn = 1, .dma_len = 1,
+         .preload = true, .epsn = 0x2D00,
+         .exp_write = true, .exp_epsn = 0x2D00, .exp_maxRcvPsn = 0x2CFF, .exp_lowestUnsackedPsn = 0x2CFF, .exp_rcvdBytes = 1120, .exp_sackTriggerCnt = 1032, .exp_rqmsn = 1, .exp_error = true, .exp_recvsUsed = 0,
+         .exp_event = true, .exp_event_psn = 0x2D00, .exp_nak = AETH_NAK_INVALID_REQ, .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 12},
+        // a length error on the hole in front of a received packet: cack does not move, nothing is completed. The QP is in ERROR,
+        // so the correct retransmission is dropped too
+        {.name = "IBH FSM 93 bad length closes hole", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 46, .psn = 0x2E00, .udp_len = 1080, .dma_len = 1037,
+         .preload = true, .epsn = 0x2E00, .bitmap = BIT(1), .lastmap = BIT(1),
+         .exp_write = true, .exp_epsn = 0x2E00, .exp_bitmap = BIT(1), .exp_lastmap = BIT(1), .exp_maxRcvPsn = 0x2E01, .exp_lowestUnsackedPsn = 0x2DFF, .exp_rcvdBytes = 1120, .exp_sackTriggerCnt = 1036, .exp_rqmsn = 1, .exp_error = true,
+         .exp_event = true, .exp_event_psn = 0x2E00, .exp_nak = AETH_NAK_INVALID_REQ, .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 12},
+        {.name = "IBH FSM 94 hole retransmitted, QP in ERROR", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 46, .psn = 0x2E00, .udp_len = 1080,
+         .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 12},
+        // DMA length of multi-packet messages (Table 6-14 2, note 3; Table 6-5): every packet but the LAST carries PMTU, so the LAST must
+        // carry exactly what the DMA length leaves, ((dmaLen - 1) mod PMTU) + 1 bytes, and a FIRST / MIDDLE / LAST needs dmaLen > PMTU
+        {.name = "IBH FSM 95 LAST < what dmaLen leaves", .op_code = MRC_RDMA_WRITE_LAST, .partition_key = 0xFFFF, .dest_qp = 47, .psn = 0x2F00, .udp_len = 1080, .dma_len = 2 * PMTU + 1037,
+         .preload = true, .epsn = 0x2F00,
+         .exp_write = true, .exp_epsn = 0x2F00, .exp_maxRcvPsn = 0x2EFF, .exp_lowestUnsackedPsn = 0x2EFF, .exp_rcvdBytes = 1120, .exp_sackTriggerCnt = 1036, .exp_rqmsn = 1, .exp_error = true,
+         .exp_event = true, .exp_event_psn = 0x2F00, .exp_nak = AETH_NAK_INVALID_REQ, .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 12},
+        {.name = "IBH FSM 96 LAST = what dmaLen leaves", .op_code = MRC_RDMA_WRITE_LAST, .partition_key = 0xFFFF, .dest_qp = 48, .psn = 0x3000, .udp_len = 1080, .dma_len = 2 * PMTU + 1036,
+         .preload = true, .epsn = 0x3000,
+         .exp_write = true, .exp_epsn = 0x3001, .exp_maxRcvPsn = 0x3000, .exp_lowestUnsackedPsn = 0x3000, .exp_rcvdBytes = 1120, .exp_sackTriggerCnt = 1036, .exp_rqmsn = 1,
+         .exp_metaOut = true, .exp_msnInc = 1, .exp_cack = 0x3000,
+         .exp_regInvalidPsnDropCount = 12},
+        {.name = "IBH FSM 97 LAST IMM = what dmaLen leaves", .op_code = MRC_RDMA_WRITE_LAST_IMM, .partition_key = 0xFFFF, .dest_qp = 49, .psn = 0x3100, .udp_len = 1080, .rqmsn = 1, .dma_len = PMTU + 1032,
+         .preload = true, .epsn = 0x3100, .recvs = 1,
+         .exp_write = true, .exp_epsn = 0x3101, .exp_maxRcvPsn = 0x3100, .exp_lowestUnsackedPsn = 0x3100, .exp_rcvdBytes = 1120, .exp_sackTriggerCnt = 1032, .exp_rqmsn = 2, .exp_recvsUsed = 1,
+         .exp_metaOut = true, .exp_msnInc = 1, .exp_immInc = 1, .exp_cack = 0x3100,
+         .exp_regInvalidPsnDropCount = 12},
+        {.name = "IBH FSM 98 LAST, dmaLen = payload", .op_code = MRC_RDMA_WRITE_LAST, .partition_key = 0xFFFF, .dest_qp = 50, .psn = 0x3200, .udp_len = 1080, .dma_len = 1036,
+         .preload = true, .epsn = 0x3200,
+         .exp_write = true, .exp_epsn = 0x3200, .exp_maxRcvPsn = 0x31FF, .exp_lowestUnsackedPsn = 0x31FF, .exp_rcvdBytes = 1120, .exp_sackTriggerCnt = 1036, .exp_rqmsn = 1, .exp_error = true,
+         .exp_event = true, .exp_event_psn = 0x3200, .exp_nak = AETH_NAK_INVALID_REQ, .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 12},
+        {.name = "IBH FSM 99 FIRST, dmaLen = PMTU", .op_code = MRC_RDMA_WRITE_FIRST, .partition_key = 0xFFFF, .dest_qp = 51, .psn = 0x3300, .udp_len = 4140, .dma_len = PMTU,
+         .preload = true, .epsn = 0x3300,
+         .exp_write = true, .exp_epsn = 0x3300, .exp_maxRcvPsn = 0x32FF, .exp_lowestUnsackedPsn = 0x32FF, .exp_rcvdBytes = 4180, .exp_sackTriggerCnt = 4096, .exp_rqmsn = 1, .exp_error = true,
+         .exp_event = true, .exp_event_psn = 0x3300, .exp_nak = AETH_NAK_INVALID_REQ, .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 12},
+        {.name = "IBH FSM 100 MIDDLE, dmaLen = PMTU", .op_code = MRC_RDMA_WRITE_MIDDLE, .partition_key = 0xFFFF, .dest_qp = 52, .psn = 0x3400, .udp_len = 4140, .dma_len = PMTU,
+         .preload = true, .epsn = 0x3400,
+         .exp_write = true, .exp_epsn = 0x3400, .exp_maxRcvPsn = 0x33FF, .exp_lowestUnsackedPsn = 0x33FF, .exp_rcvdBytes = 4180, .exp_sackTriggerCnt = 4096, .exp_rqmsn = 1, .exp_error = true,
+         .exp_event = true, .exp_event_psn = 0x3400, .exp_nak = AETH_NAK_INVALID_REQ, .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 12},
+        {.name = "IBH FSM 101 MIDDLE, dmaLen = PMTU + 1", .op_code = MRC_RDMA_WRITE_MIDDLE, .partition_key = 0xFFFF, .dest_qp = 53, .psn = 0x3500, .udp_len = 4140, .dma_len = PMTU + 1,
+         .preload = true, .epsn = 0x3500,
+         .exp_write = true, .exp_epsn = 0x3501, .exp_maxRcvPsn = 0x3500, .exp_lowestUnsackedPsn = 0x3500, .exp_rcvdBytes = 4180, .exp_sackTriggerCnt = 4096, .exp_rqmsn = 1,
+         .exp_metaOut = true, .exp_msnInc = 0, .exp_cack = 0x3500,
+         .exp_regInvalidPsnDropCount = 12},
     };
 } // namespace
 
@@ -696,7 +925,7 @@ static int runProbeChecks(RxIbhFsmTestBench& tb)
     std::cout << "\n" << name << "\n" << std::endl;
     tb.metaIn.write(ibhMeta(MRC_RDMA_WRITE_ONLY, 0xFFFF, 20, 0x2000, true, false, false, false));
     tb.udpInfoIn.write(rxUdpInfo(1080, 0x11, false));
-    tb.exhMetaFifo.write(exhMeta(1, 0, 0));
+    tb.exhMetaFifo.write(exhMeta(1, 0, 0, 1080 - 44));
     tb.probeIn.write(probeEvent(20, 0x0003, 0x22, 0x33));
     for (int c = 0; c < 6; ++c) tb.tickOneCycle();
     expect("state table reads", tb.reads, 2);
@@ -734,7 +963,7 @@ int runRxIbhFsmTest()
         tb.stateTable[tc.dest_qp & 0xFFFF].recvsPosted += tc.post; // like qp_interface does on a post
         tb.metaIn.write(buildIbhMeta(tc));
         tb.udpInfoIn.write(rxUdpInfo(tc.udp_len, rowEntropy(tcIndex), tc.ecn));
-        tb.exhMetaFifo.write(exhMeta(1, tc.rqmsn, rowTimestamp(tcIndex)));
+        tb.exhMetaFifo.write(exhMeta(1, tc.rqmsn, rowTimestamp(tcIndex), rowDmaLen(tc)));
         const uint16_t head = tb.stateTable[tc.dest_qp & 0xFFFF].rqmsn.to_uint();
 
         // 5 is the number of cycles needed for every input to be processed (would be 4 without cache! Reason about it)

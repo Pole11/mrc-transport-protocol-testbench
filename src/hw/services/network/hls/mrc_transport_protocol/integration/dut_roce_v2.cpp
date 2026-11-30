@@ -8,12 +8,15 @@
 #include "util.hpp"
 
 #include "rocev2/rocev2.hpp"
+#include "mrc_transport_protocol/mrc_headers.hpp" // SackExHeader, to read the SACKs sent back
 
 #ifndef __VITIS_HLS__ // uses the g++ rocev2_top (net_axis ports): make run only
 
 // rocev2_top (the IP) with real IPv4/UDP frames: the WriteIMM completions of the transport must reach its
 // m_axis_rx_imm_meta port, and the write commands must carry lst only on the packet that completes WriteIMMs.
-// The frames get their ICRC from a second crc instance (INSTID 1), the same code the stack uses on TX
+// The frames get their ICRC from a second crc instance (INSTID 1), the same code the stack uses on TX.
+// ECN through the IP layer: the IPv4 TOS of each frame must reach the transport (CE = SACK with m = SKIP), and every
+// frame the stack sends back (ACK, SACK) must carry the control TOS (DSCP_CONTROL, not ECN capable, Table 7-8)
 
 void rocev2_top(stream<net_axis<DATA_WIDTH> >& s_axis_rx_data, stream<net_axis<DATA_WIDTH> >& m_axis_tx_data,
                 stream<txMeta>& s_axis_sq_meta, stream<ackMeta>& m_axis_rx_ack_meta, stream<immMeta>& m_axis_rx_imm_meta,
@@ -41,10 +44,14 @@ namespace
         uint32_t psn;
         uint16_t rqmsn;
         uint32_t immDt;
+        uint8_t tos;   // IPv4 TOS: DSCP[7:2] | ECN[1:0], CE = 0b11
+        uint32_t dmalen = 64; // RETH DMA length, the payload is always 64 bytes: anything else is a length error (Table 6-14)
 
         // expected
         bool exp_lst;                  // lst of its write command
         std::vector<uint32_t> exp_imm; // ImmDt on m_axis_rx_imm_meta, in order, last = 1 only on the final one
+        uint8_t exp_nak = 0;           // AETH syndrome of the NAK sent back instead of a SACK (nothing written), 0 = accepted
+        bool exp_dropped = false;      // dropped silently: nothing written, nothing sent back
     };
 
     struct Rocev2TestBench
@@ -90,7 +97,7 @@ namespace
         appendNetworkOrder16(transport, 0);
         appendNetworkOrder64(transport, 0x1000);    // RETH
         appendNetworkOrder32(transport, 0);
-        appendNetworkOrder32(transport, 64);
+        appendNetworkOrder32(transport, tc.dmalen);
         if (tc.opcode == MRC_RDMA_WRITE_ONLY_IMM)
             appendNetworkOrder32(transport, tc.immDt);
         const std::vector<uint8_t> payload = buildWritePayload(64, tc.psn);
@@ -99,7 +106,7 @@ namespace
         const uint16_t udpLength = 8 + transport.size() + 4;
         std::vector<uint8_t> frame;
         appendNetworkOrder8(frame, 0x45);           // IPv4, 20-byte header
-        appendNetworkOrder8(frame, 0);
+        appendNetworkOrder8(frame, tc.tos);
         appendNetworkOrder16(frame, 20 + udpLength);
         appendNetworkOrder32(frame, 0x00004000);    // id, don't fragment
         appendNetworkOrder8(frame, 64);             // TTL
@@ -142,8 +149,9 @@ namespace
         sendFrame(tb, tc);
         for (int c = 0; c < 500; ++c) tb.tickOneCycle();
 
-        if (tb.mem_write_cmd.size() != 1) fail("expected 1 write command, got " + std::to_string(tb.mem_write_cmd.size()));
-        else if (tb.mem_write_cmd.read().lst != tc.exp_lst) fail(std::string("write command lst != ") + (tc.exp_lst ? "1" : "0"));
+        const bool accepted = !tc.exp_nak && !tc.exp_dropped;
+        if (tb.mem_write_cmd.size() != (accepted ? 1u : 0u)) fail("expected " + std::to_string(accepted) + " write command(s), got " + std::to_string(tb.mem_write_cmd.size()));
+        else if (accepted && tb.mem_write_cmd.read().lst != tc.exp_lst) fail(std::string("write command lst != ") + (tc.exp_lst ? "1" : "0"));
 
         if (tb.imm_meta.size() != tc.exp_imm.size())
             fail("expected " + std::to_string(tc.exp_imm.size()) + " WriteIMM completion(s), got " + std::to_string(tb.imm_meta.size()));
@@ -154,20 +162,71 @@ namespace
                      m.imm.to_string(16) + ", last " + std::to_string(m.last.to_uint()));
         }
 
+        // frames sent back: IPv4 + UDP + BTH ... Every row is a Write with a = 1: accepted, exactly one SACK (7.5.2) with m = SKIP if
+        // the Write was CE marked; with a length error, one NAK (AETH) with its PSN and no SACK. Everything sent is a control packet: control TOS
+        const uint8_t tosControl = DSCP_CONTROL.to_uint() << 2;
+        const bool ce = (tc.tos & 0x3) == 0x3;
+        size_t frames = 0, sacks = 0, naks = 0;
+        std::vector<uint8_t> f;
+        while (!tb.tx_data.empty()) {
+            const net_axis<DATA_WIDTH> w = tb.tx_data.read();
+            for (int b = 0; b < DATA_WIDTH / 8; ++b)
+                if (w.keep[b]) f.push_back(w.data(b * 8 + 7, b * 8).to_uint());
+            if (!w.last) continue;
+            ++frames;
+            const std::string tag = "tx frame " + std::to_string(frames) + ": ";
+            if (f.size() < 28 + 12 || f[0] != 0x45) fail(tag + "not an IPv4 / UDP / BTH frame");
+            else {
+                if (f[1] != tosControl)
+                    fail(tag + "opcode " + std::to_string(f[28]) + ", TOS " + std::to_string(f[1]) + " != control " + std::to_string(tosControl));
+                if (f[28] == MRC_SACK && f.size() >= 40 + SACK_SIZE / 8) {
+                    ++sacks;
+                    ap_uint<SACK_SIZE> raw = 0;
+                    for (int b = 0; b < SACK_SIZE / 8; ++b) raw(8 * b + 7, 8 * b) = f[40 + b];
+                    SackExHeader<DATA_WIDTH> h;
+                    h.setRawHeader(raw);
+                    if (h.getMark() != (ce ? SACK_M_SKIP : SACK_M_NONE))
+                        fail(tag + "SACK m " + std::to_string(h.getMark().to_uint()) + ", the Write was " + (ce ? "" : "not ") + "CE marked");
+                    if (h.getAckPsn() != tc.psn) fail(tag + "SACK ack_psn " + h.getAckPsn().to_string(16) + " is not the Write");
+                }
+                if (f[28] == MRC_ACK && f.size() >= 44 && (f[40] >> 5) == 0x3) { // AETH syndrome 011x xxxx: NAK
+                    ++naks;
+                    const uint32_t psn = (f[37] << 16) | (f[38] << 8) | f[39];
+                    if (f[40] != tc.exp_nak) fail(tag + "NAK syndrome " + std::to_string(f[40]) + " != " + std::to_string(tc.exp_nak));
+                    if (psn != tc.psn)       fail(tag + "NAK psn " + std::to_string(psn) + " is not the Write");
+                }
+            }
+            f.clear();
+        }
+        if (sacks != (accepted ? 1u : 0u)) fail("expected " + std::to_string(accepted) + " SACK(s), got " + std::to_string(sacks) + " in " + std::to_string(frames) + " frame(s)");
+        if (naks != (tc.exp_nak ? 1u : 0u)) fail("expected " + std::to_string(tc.exp_nak ? 1 : 0) + " NAK(s), got " + std::to_string(naks));
+        if (tc.exp_dropped && frames != 0)  fail("dropped silently, but " + std::to_string(frames) + " frame(s) were sent back");
+
         while (!tb.mem_write_cmd.empty())  tb.mem_write_cmd.read();
         while (!tb.imm_meta.empty())       tb.imm_meta.read();
         while (!tb.mem_write_data.empty()) tb.mem_write_data.read();
-        while (!tb.tx_data.empty())        tb.tx_data.read();
         while (!tb.ack_meta.empty())       tb.ack_meta.read();
         return returnValue;
     }
 
     const Rocev2TestCase rocev2TestCases[] = {
-        {.name = "ROCEV2 01 WriteIMM",              .opcode = MRC_RDMA_WRITE_ONLY_IMM, .psn = FIRST_PSN,     .rqmsn = 1, .immDt = 0xCAFE0001, .exp_lst = true,  .exp_imm = {0xCAFE0001}},
-        {.name = "ROCEV2 02 plain Write",           .opcode = MRC_RDMA_WRITE_ONLY,     .psn = FIRST_PSN + 1, .rqmsn = 0, .immDt = 0,          .exp_lst = false, .exp_imm = {}},
+        // TOS 0x02: ECT(0), DSCP 0, what an MRC sender puts on data
+        {.name = "ROCEV2 01 WriteIMM",              .opcode = MRC_RDMA_WRITE_ONLY_IMM, .psn = FIRST_PSN,     .rqmsn = 1, .immDt = 0xCAFE0001, .tos = 0x02, .exp_lst = true,  .exp_imm = {0xCAFE0001}},
+        {.name = "ROCEV2 02 plain Write",           .opcode = MRC_RDMA_WRITE_ONLY,     .psn = FIRST_PSN + 1, .rqmsn = 0, .immDt = 0,          .tos = 0x02, .exp_lst = false, .exp_imm = {}},
         // out of order: RQMSN 3 is held behind the hole at FIRST_PSN + 2, which then releases both
-        {.name = "ROCEV2 03 WriteIMM held",         .opcode = MRC_RDMA_WRITE_ONLY_IMM, .psn = FIRST_PSN + 3, .rqmsn = 3, .immDt = 0xCAFE0003, .exp_lst = false, .exp_imm = {}},
-        {.name = "ROCEV2 04 WriteIMM closes hole",  .opcode = MRC_RDMA_WRITE_ONLY_IMM, .psn = FIRST_PSN + 2, .rqmsn = 2, .immDt = 0xCAFE0002, .exp_lst = true,  .exp_imm = {0xCAFE0002, 0xCAFE0003}},
+        {.name = "ROCEV2 03 WriteIMM held",         .opcode = MRC_RDMA_WRITE_ONLY_IMM, .psn = FIRST_PSN + 3, .rqmsn = 3, .immDt = 0xCAFE0003, .tos = 0x02, .exp_lst = false, .exp_imm = {}},
+        {.name = "ROCEV2 04 WriteIMM closes hole",  .opcode = MRC_RDMA_WRITE_ONLY_IMM, .psn = FIRST_PSN + 2, .rqmsn = 2, .immDt = 0xCAFE0002, .tos = 0x02, .exp_lst = true,  .exp_imm = {0xCAFE0002, 0xCAFE0003}},
+        // ECN marked by a switch on the way: CE (0b11) reaches the transport through IPv4 and UDP, alone or under a DSCP.
+        // ECT(1) with the same DSCP is not CE
+        {.name = "ROCEV2 05 Write CE",              .opcode = MRC_RDMA_WRITE_ONLY,     .psn = FIRST_PSN + 4, .rqmsn = 0, .immDt = 0,          .tos = 0x03, .exp_lst = false, .exp_imm = {}},
+        {.name = "ROCEV2 06 Write DSCP 46 ECT(1)",  .opcode = MRC_RDMA_WRITE_ONLY,     .psn = FIRST_PSN + 5, .rqmsn = 0, .immDt = 0,          .tos = 0xB9, .exp_lst = false, .exp_imm = {}},
+        {.name = "ROCEV2 07 WriteIMM DSCP 46 CE",   .opcode = MRC_RDMA_WRITE_ONLY_IMM, .psn = FIRST_PSN + 6, .rqmsn = 4, .immDt = 0xCAFE0004, .tos = 0xBB, .exp_lst = true,  .exp_imm = {0xCAFE0004}},
+        // length error (DMA length 100, 64 bytes of payload): NAK Invalid Request with control TOS, no SACK even with CE, QP to ERROR.
+        // The next correct Write is dropped silently
+        {.name = "ROCEV2 08 Write length error CE", .opcode = MRC_RDMA_WRITE_ONLY,     .psn = FIRST_PSN + 7, .rqmsn = 0, .immDt = 0,          .tos = 0x03, .dmalen = 100,
+         .exp_lst = false, .exp_imm = {}, .exp_nak = 0x61},
+        {.name = "ROCEV2 09 Write, QP in ERROR",    .opcode = MRC_RDMA_WRITE_ONLY,     .psn = FIRST_PSN + 8, .rqmsn = 0, .immDt = 0,          .tos = 0x02,
+         .exp_lst = false, .exp_imm = {}, .exp_dropped = true},
     };
 } // namespace
 

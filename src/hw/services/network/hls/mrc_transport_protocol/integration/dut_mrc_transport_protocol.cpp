@@ -278,6 +278,16 @@ namespace
         return packet;
     }
 
+    // IP TOS of each transmitted packet (Table 7-8): control packets (ACK, NAK, SACK) in the control class and not ECN capable,
+    // data (first transmissions and retransmissions) ECT(0) so that a switch can mark it CE (7.5.5.1). The DSCP values are the
+    // DUT's (they must match the switch configuration), the ECN bits and which class each packet gets are what is checked
+    const uint8_t TOS_CONTROL = (DSCP_CONTROL.to_uint()        << 2) | 0x0;
+    const uint8_t TOS_DATA    = (DSCP_NO_TRIM.to_uint()        << 2) | 0x2;
+    const uint8_t TOS_RETX    = (DSCP_TRIMMABLE_RETX.to_uint() << 2) | 0x2;
+    // TOS of a received packet: ECT(0) like the DUT sends, CE when a switch marked it
+    uint8_t rxTos(bool ce) { return (DSCP_NO_TRIM.to_uint() << 2) | (ce ? 0x3 : 0x2); }
+    std::string hexTos(uint8_t t) { std::ostringstream o; o << "0x" << std::hex << (unsigned) t; return o.str(); }
+
     // every SACK (0xDC) sent during the current group, with its tx_meta: checked by checkGroupSacks at the end of the group
     struct WireSack { std::vector<uint8_t> p; ipUdpMeta meta; };
     std::vector<WireSack> groupSacks;
@@ -329,6 +339,7 @@ namespace
         // keep tx_meta aligned with tx_data: one meta per packet consumed
         for (size_t i = 0; i < txPkts.size() && !tb.tx_meta.empty(); ++i) {
             const ipUdpMeta m = tb.tx_meta.read();
+            if (m.tos != TOS_CONTROL) fail("tx opcode " + hexTos(txPkts[i].empty() ? 0 : txPkts[i][0]) + ": TOS " + hexTos(m.tos) + " != control " + hexTos(TOS_CONTROL));
             if (!txPkts[i].empty() && txPkts[i][0] == MRC_SACK) groupSacks.push_back({txPkts[i], m});
         }
 
@@ -448,7 +459,8 @@ namespace
                 if (word.keep[bit]) p.push_back(static_cast<uint8_t>(word.data(bit * 8 + 7, bit * 8).to_uint()));
             if (word.last) break;
         }
-        if (!tb.tx_meta.empty()) tb.tx_meta.read();
+        const ipUdpMeta meta = tb.tx_meta.empty() ? ipUdpMeta() : tb.tx_meta.read();
+        if (!p.empty() && meta.tos != TOS_RETX) fail("retransmission TOS " + hexTos(meta.tos) + " != " + hexTos(TOS_RETX));
 
         if (p.size() < 12) {
             fail("expected the retransmission of the NACKed psn, got nothing");
@@ -488,7 +500,7 @@ namespace
     int checkGroupSacks(const std::vector<size_t>& group, const TestCase* testCases)
     {
         int failures = 0;
-        std::vector<size_t> probesAnswered(group.size(), 0); // SACKs matched to each row
+        std::vector<size_t> probesAnswered(group.size(), 0); // SACKs matched to each row (probe or write)
         for (size_t n = 0; n < groupSacks.size(); ++n) {
             const std::vector<uint8_t>& p = groupSacks[n].p;
             const std::string tag = "[FAIL SACK " + std::to_string(n) + " of group] ";
@@ -507,39 +519,43 @@ namespace
             const uint32_t bthPsn = (p[9] << 16) | (p[10] << 8) | p[11];
             const bool     bthA   = p[8] >> 7 & 1;
             const bool     bthRtx = p[8] >> 5 & 1;
-            const uint32_t local  = h.getSpdcid().to_uint();
+            // Table 7-15: spdcid = requestor QP (the remote one, which receives the SACK), dpdcid = responder QP (local)
+            const uint32_t local  = h.getDpdcid().to_uint();
             const uint32_t remote = (REMOTE_QPN + local - RSP_QP_0) & 0xFFFF;
 
             if (bthDqp != remote)                      fail("BTH dqp " + hex(bthDqp) + " != remote QPN " + hex(remote));
-            if (h.getDpdcid() != remote)               fail("dpdcid " + hex(h.getDpdcid().to_uint()) + " != remote QPN " + hex(remote));
+            if (h.getSpdcid() != remote)               fail("spdcid " + hex(h.getSpdcid().to_uint()) + " != remote (requestor) QPN " + hex(remote));
             if (bthPsn != h.getCackPsn())              fail("BTH psn " + hex(bthPsn) + " != cack_psn " + hex(h.getCackPsn().to_uint()));
             if (bthA)                                  fail("BTH a = 1 on a SACK");
             if (h.getMpr() != MRC_MPR_FIELD)           fail("mpr " + hex(h.getMpr().to_uint()));
             if (h.getCcType() != MRC_CC_TYPE_DEFAULT)  fail("cc_type " + hex(h.getCcType().to_uint()));
             if (h.getCcFlags() != 0)                   fail("cc_fl " + hex(h.getCcFlags().to_uint()));
-            if (h.getMark() != SACK_M_NONE)            fail("m " + hex(h.getMark().to_uint()) + ", no ECN in this bench");
             if (h.getEntropy() != REMOTE_UDP_PORT)     fail("entropy " + hex(h.getEntropy().to_uint()) + " != UDP source port");
             if (h.getSackOffset() == 0 && !h.getSackBitmap()[0]) fail("sack_offset 0 but bit 0 (cack_psn) not set");
             if (h.getSackOffset() < 0)                 fail("negative sack_offset " + std::to_string(h.getSackOffset().to_int()));
             if (h.getRestoreCwnd() || h.getRcvCwndPenalty() != 0) fail("restore_cwnd / rcv_cwnd_penalty set");
             if (h.getOooCount() > MRC_MPR)             fail("ooo_count " + std::to_string(h.getOooCount().to_uint()));
 
-            // the triggering row: same QP and PSN (or probe_id), not used by another SACK (one SACK per packet at most),
-            // preferring one whose rtx / timestamp agree (a retransmission has the PSN of the original)
+            // the triggering row: same QP and PSN (or probe_id), not used by another SACK (one SACK per packet at most, none for
+            // a row with exp_sacks = 0), preferring one whose rtx / timestamp / m agree (a retransmission has the PSN of the original).
+            // m = SKIP only for a packet marked CE (7.5.2.1), a probe response has m = NONE
             long candidate = -1, consistent = -1;
             for (size_t k = 0; k < group.size(); ++k) {
                 const TestCase& c = testCases[group[k]];
-                if (probesAnswered[k]) continue;
+                const int cap = (c.kind == TestCaseKind::WRITE && c.write.exp_sacks >= 0) ? c.write.exp_sacks : 1;
+                if ((int) probesAnswered[k] >= cap) continue;
                 bool sameRow = false, agrees = false;
                 if (h.isProbeResponse() && c.kind == TestCaseKind::PROBE)
                 {
                     sameRow = (c.probe.dqp & 0xFFFF) == local && c.probe.probe_id == h.getProbeId();
-                    agrees  = h.getCcTxTimestamp() == (c.probe.ftype == MRC_FTYPE_TS ? c.probe.tx_timestamp : 0) && !bthRtx;
+                    agrees  = h.getCcTxTimestamp() == (c.probe.ftype == MRC_FTYPE_TS ? c.probe.tx_timestamp : 0) && !bthRtx
+                              && h.getMark() == SACK_M_NONE;
                 }
                 else if (!h.isProbeResponse() && c.kind == TestCaseKind::WRITE)
                 {
                     sameRow = (c.write.dqp & 0xFFFF) == local && c.write.psn == h.getAckPsn();
-                    agrees  = h.getCcTxTimestamp() == (c.write.ts ? c.write.tx_timestamp : 0) && bthRtx == (c.write.rtx != 0);
+                    agrees  = h.getCcTxTimestamp() == (c.write.ts ? c.write.tx_timestamp : 0) && bthRtx == (c.write.rtx != 0)
+                              && h.getMark() == (c.write.ce ? SACK_M_SKIP : SACK_M_NONE);
                 }
                 if (sameRow && candidate < 0)  candidate  = k;
                 if (sameRow && agrees && consistent < 0) consistent = k;
@@ -551,8 +567,10 @@ namespace
                 const TestCase& c = testCases[group[candidate]];
                 const bool probe = c.kind == TestCaseKind::PROBE;
                 const uint16_t ts = probe ? (c.probe.ftype == MRC_FTYPE_TS ? c.probe.tx_timestamp : 0) : (c.write.ts ? c.write.tx_timestamp : 0);
+                const unsigned m  = (!probe && c.write.ce) ? SACK_M_SKIP : SACK_M_NONE;
                 fail(std::string(probe ? c.probe.name : c.write.name) + ": tx_timestamp " + hex(h.getCcTxTimestamp().to_uint()) + " (exp " + hex(ts)
-                     + "), BTH rtx " + std::to_string(bthRtx) + " (exp " + std::to_string(probe ? 0 : c.write.rtx) + ")");
+                     + "), BTH rtx " + std::to_string(bthRtx) + " (exp " + std::to_string(probe ? 0 : c.write.rtx) + ")"
+                     + ", m " + std::to_string(h.getMark().to_uint()) + " (exp " + std::to_string(m) + ")");
             } else {
                 fail(std::string(h.isProbeResponse() ? "probe response" : "SACK") + " qp " + hex(local) + " ack_psn " + hex(h.getAckPsn().to_uint())
                      + " (offset " + std::to_string(h.getAckPsnOffset().to_int()) + ") matches no unused row of the group");
@@ -562,6 +580,11 @@ namespace
             const TestCase& c = testCases[group[k]];
             if (c.kind == TestCaseKind::PROBE && probesAnswered[k] != 1) {
                 std::cerr << "[FAIL " << c.probe.name << "] expected 1 SACK with pr = 1 and probe_id 0x" << std::hex << c.probe.probe_id << std::dec
+                          << ", got " << probesAnswered[k] << std::endl;
+                ++failures;
+            }
+            if (c.kind == TestCaseKind::WRITE && c.write.exp_sacks >= 0 && (int) probesAnswered[k] != c.write.exp_sacks) {
+                std::cerr << "[FAIL " << c.write.name << "] expected " << (int) c.write.exp_sacks << " SACK(s) for psn 0x" << std::hex << c.write.psn << std::dec
                           << ", got " << probesAnswered[k] << std::endl;
                 ++failures;
             }
@@ -612,11 +635,21 @@ int runMrcTransportProtocolTest()
             tb.sq_meta.write(txMeta(MRC_RDMA_WRITE_ONLY, qpn, 1, 1, 0, psnTag << 48, 0xA00000, 64, 0));
         }
     for (int i = 0; i < 300; ++i) tb.tickOneCycle();
+    int failures = 0;
+    // first transmissions: data, ECT(0)
+    size_t startupWrites = 0;
+    while (!tb.tx_meta.empty()) {
+        const ipUdpMeta m = tb.tx_meta.read();
+        ++startupWrites;
+        if (m.tos != TOS_DATA) { std::cerr << "[FAIL start-up write " << startupWrites << "] TOS " << hexTos(m.tos) << " != data " << hexTos(TOS_DATA) << std::endl; ++failures; }
+    }
+    if (startupWrites != (REQ_QP_4 - REQ_QP_0 + 1) * REQ_WRITES) {
+        std::cerr << "[FAIL] " << startupWrites << " start-up write(s) on tx_meta, expected " << (REQ_QP_4 - REQ_QP_0 + 1) * REQ_WRITES << std::endl;
+        ++failures;
+    }
     while (!tb.tx_data.empty()) tb.tx_data.read();
-    while (!tb.tx_meta.empty()) tb.tx_meta.read();
 
     std::vector<size_t> group; // rows fed but not checked yet
-    int failures = 0;
     const size_t testCaseCount = sizeof(testCases) / sizeof(testCases[0]);
     for (size_t tcIndex = 0; tcIndex < testCaseCount; ++tcIndex) {
         const TestCase& tc = testCases[tcIndex];
@@ -657,7 +690,7 @@ int runMrcTransportProtocolTest()
         trace << std::dec << "\"}\n";
 
         const uint16_t udp_length = static_cast<uint16_t>(8 + packet.size() + 4);
-        tb.rx_meta.write(ipUdpMeta(REMOTE_IP, REMOTE_UDP_PORT, RDMA_DEFAULT_PORT, udp_length));
+        tb.rx_meta.write(ipUdpMeta(REMOTE_IP, REMOTE_UDP_PORT, RDMA_DEFAULT_PORT, udp_length, rxTos(tc.kind == TestCaseKind::WRITE && tc.write.ce)));
 
         const size_t bytesPerWord = DATA_WIDTH / 8;
         for (size_t byteIndex = 0; byteIndex < packet.size(); byteIndex += bytesPerWord) {
@@ -711,18 +744,23 @@ int runMrcTransportProtocolTest()
             while (!tb.rx_imm_meta.empty())    tb.rx_imm_meta.read();
             bool packetStart = true;
             std::vector<uint8_t> pkt;
-            while (!tb.tx_data.empty()) {   // unclaimed NAKs/SACKs are fine, anything else (e.g. a retransmission) is not
+            while (!tb.tx_data.empty()) {   // unclaimed SACKs are fine, anything else (an ACK/NAK no row expects, a retransmission) is not
                 const net_axis<DATA_WIDTH> word = tb.tx_data.read();
                 const unsigned opcode = word.data(7, 0).to_uint();
-                const bool isNak = opcode == MRC_ACK && word.data(102, 101) == AETH_NAK;
-                if (packetStart && opcode != MRC_SACK && !isNak) {
-                    std::cerr << "[FAIL] leftover tx packet at end of group, opcode 0x" << std::hex << opcode << std::dec << std::endl;
+                if (packetStart && opcode != MRC_SACK) {
+                    std::cerr << "[FAIL] leftover tx packet at end of group, opcode 0x" << std::hex << opcode;
+                    if (opcode == MRC_ACK) std::cerr << " syndrome 0x" << word.data(103, 96).to_uint() << " psn 0x" << ((word.data(79, 72).to_uint() << 16) | (word.data(87, 80).to_uint() << 8) | word.data(95, 88).to_uint());
+                    std::cerr << std::dec << std::endl;
                     ++failures;
                 }
                 for (size_t bit = 0; bit < DATA_WIDTH / 8; ++bit)
                     if (word.keep[bit]) pkt.push_back(static_cast<uint8_t>(word.data(bit * 8 + 7, bit * 8).to_uint()));
                 if (word.last) {
                     const ipUdpMeta m = tb.tx_meta.empty() ? ipUdpMeta() : tb.tx_meta.read();
+                    if (m.tos != TOS_CONTROL) {
+                        std::cerr << "[FAIL] tx opcode " << hexTos(pkt.empty() ? 0 : pkt[0]) << " at end of group: TOS " << hexTos(m.tos) << " != control " << hexTos(TOS_CONTROL) << std::endl;
+                        ++failures;
+                    }
                     if (!pkt.empty() && pkt[0] == MRC_SACK) groupSacks.push_back({pkt, m});
                     pkt.clear();
                 }

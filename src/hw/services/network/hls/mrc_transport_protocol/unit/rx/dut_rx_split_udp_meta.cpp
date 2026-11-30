@@ -12,8 +12,8 @@
 #include "axi_utils.hpp"
 #include "mrc_transport_protocol/rx/rx_split_udp_meta.hpp"
 
-// this module must output the input ipUdpMeta (remote address, remote port, local port, length)
-// 1. to dataOut if splitIn = False
+// this module must output the input ipUdpMeta (remote address, remote port, local port, length, tos)
+// 1. to dataOut if splitIn = False, with its rxUdpInfo (length, entropy = remote port, ecn = IP ECN is CE) on dataInfoOut
 // 2. to ctrlOut if splitIn = True
 
 namespace 
@@ -30,6 +30,7 @@ namespace
         uint16_t their_port;
         uint16_t my_port;
         uint16_t	length;
+        uint8_t tos = IPV4_DEFAULT_TOS; // IP TOS / IPv6 Traffic Class: DSCP[7:2] | ECN[1:0]
         bool splitIn;
 
         // expected
@@ -41,6 +42,7 @@ namespace
         uint16_t exp_ctrl_their_port;
         uint16_t exp_ctrl_my_port;
         uint16_t	exp_ctrl_length;
+        bool exp_ecn; // dataInfoOut.ecn: ECN = CE (0b11), whatever the DSCP
     };
 
     struct RxUdpMetaTestBench
@@ -66,7 +68,7 @@ namespace
 
     ipUdpMeta buildIpUdpMeta(const SplitIpUdpMetaTestCase& testCase)
     {
-        return ipUdpMeta(testCase.their_address, testCase.their_port, testCase.my_port, testCase.length);
+        return ipUdpMeta(testCase.their_address, testCase.their_port, testCase.my_port, testCase.length, testCase.tos);
     }
 
     bool checkWhichOutputIsUsed(RxUdpMetaTestBench& tb, const SplitIpUdpMetaTestCase& tc) 
@@ -94,13 +96,14 @@ namespace
             expect("dataOut.their_port",    m.their_port,    tc.exp_data_their_port);
             expect("dataOut.my_port",       m.my_port,       tc.exp_data_my_port);
             expect("dataOut.length",        m.length,        tc.exp_data_length);
+            expect("dataOut.tos",           m.tos,           tc.tos);
         }
-        // what rx_ibh_fsm needs for the SACK: length, entropy = UDP source port (flow label not carried yet), no ECN
+        // what rx_ibh_fsm needs for the SACK: length, entropy = UDP source port (flow label not carried yet), ECN = CE
         if (expData && !tb.dataInfoOut.empty()) {
             const rxUdpInfo i = tb.dataInfoOut.read();
             expect("dataInfoOut.length",    i.length,        tc.exp_data_length);
             expect("dataInfoOut.entropy",   i.entropy,       tc.exp_data_their_port);
-            expect("dataInfoOut.ecn",       i.ecn,           0);
+            expect("dataInfoOut.ecn",       i.ecn,           tc.exp_ecn);
         }
         if (expCtrl && !tb.ctrlOut.empty()) {
             const ipUdpMeta m = tb.ctrlOut.read();
@@ -108,6 +111,7 @@ namespace
             expect("ctrlOut.their_port",    m.their_port,    tc.exp_ctrl_their_port);
             expect("ctrlOut.my_port",       m.my_port,       tc.exp_ctrl_my_port);
             expect("ctrlOut.length",        m.length,        tc.exp_ctrl_length);
+            expect("ctrlOut.tos",           m.tos,           tc.tos);
         }
 
         // both inputs consumed
@@ -176,6 +180,29 @@ namespace
          .exp_data_their_address = ap_uint<128>("0x0A000008"), .exp_data_their_port = 0xC015, .exp_data_my_port = 0x12B7, .exp_data_length = 100, .exp_ctrl_their_address = 0, .exp_ctrl_their_port = 0, .exp_ctrl_my_port = 0, .exp_ctrl_length = 0},
         {.name = "SPLIT 20 ctrl alternate", .their_address = ap_uint<128>("0x0A000009"), .their_port = 0xC016, .my_port = 0x12B7, .length = 32, .splitIn = true,
          .exp_data_their_address = 0, .exp_data_their_port = 0, .exp_data_my_port = 0, .exp_data_length = 0, .exp_ctrl_their_address = ap_uint<128>("0x0A000009"), .exp_ctrl_their_port = 0xC016, .exp_ctrl_my_port = 0x12B7, .exp_ctrl_length = 32},
+
+        // ECN (7.5.5.1): only CE = 0b11 is a congestion mark. ECT(0) / ECT(1) / Not-ECT are not, and the DSCP bits must neither hide nor fake it
+        {.name = "SPLIT 21 Not-ECT", .their_address = ap_uint<128>("0x0A000002"), .their_port = 0xC100, .my_port = 0x12B7, .length = 1080, .tos = 0x00, .splitIn = false,
+         .exp_data_their_address = ap_uint<128>("0x0A000002"), .exp_data_their_port = 0xC100, .exp_data_my_port = 0x12B7, .exp_data_length = 1080, .exp_ctrl_their_address = 0, .exp_ctrl_their_port = 0, .exp_ctrl_my_port = 0, .exp_ctrl_length = 0, .exp_ecn = false},
+        {.name = "SPLIT 22 ECT(1)", .their_address = ap_uint<128>("0x0A000002"), .their_port = 0xC101, .my_port = 0x12B7, .length = 1084, .tos = 0x01, .splitIn = false,
+         .exp_data_their_address = ap_uint<128>("0x0A000002"), .exp_data_their_port = 0xC101, .exp_data_my_port = 0x12B7, .exp_data_length = 1084, .exp_ctrl_their_address = 0, .exp_ctrl_their_port = 0, .exp_ctrl_my_port = 0, .exp_ctrl_length = 0, .exp_ecn = false},
+        {.name = "SPLIT 23 ECT(0)", .their_address = ap_uint<128>("0x0A000002"), .their_port = 0xC102, .my_port = 0x12B7, .length = 1088, .tos = 0x02, .splitIn = false,
+         .exp_data_their_address = ap_uint<128>("0x0A000002"), .exp_data_their_port = 0xC102, .exp_data_my_port = 0x12B7, .exp_data_length = 1088, .exp_ctrl_their_address = 0, .exp_ctrl_their_port = 0, .exp_ctrl_my_port = 0, .exp_ctrl_length = 0, .exp_ecn = false},
+        {.name = "SPLIT 24 CE", .their_address = ap_uint<128>("0x0A000002"), .their_port = 0xC103, .my_port = 0x12B7, .length = 1092, .tos = 0x03, .splitIn = false,
+         .exp_data_their_address = ap_uint<128>("0x0A000002"), .exp_data_their_port = 0xC103, .exp_data_my_port = 0x12B7, .exp_data_length = 1092, .exp_ctrl_their_address = 0, .exp_ctrl_their_port = 0, .exp_ctrl_my_port = 0, .exp_ctrl_length = 0, .exp_ecn = true},
+        {.name = "SPLIT 25 DSCP 46 Not-ECT", .their_address = ap_uint<128>("0x0A000002"), .their_port = 0xC104, .my_port = 0x12B7, .length = 1096, .tos = 0xB8, .splitIn = false,
+         .exp_data_their_address = ap_uint<128>("0x0A000002"), .exp_data_their_port = 0xC104, .exp_data_my_port = 0x12B7, .exp_data_length = 1096, .exp_ctrl_their_address = 0, .exp_ctrl_their_port = 0, .exp_ctrl_my_port = 0, .exp_ctrl_length = 0, .exp_ecn = false},
+        {.name = "SPLIT 26 DSCP 46 CE", .their_address = ap_uint<128>("0x0A000002"), .their_port = 0xC105, .my_port = 0x12B7, .length = 1100, .tos = 0xBB, .splitIn = false,
+         .exp_data_their_address = ap_uint<128>("0x0A000002"), .exp_data_their_port = 0xC105, .exp_data_my_port = 0x12B7, .exp_data_length = 1100, .exp_ctrl_their_address = 0, .exp_ctrl_their_port = 0, .exp_ctrl_my_port = 0, .exp_ctrl_length = 0, .exp_ecn = true},
+        {.name = "SPLIT 27 DSCP all ones ECT(0)", .their_address = ap_uint<128>("0x0A000002"), .their_port = 0xC106, .my_port = 0x12B7, .length = 1104, .tos = 0xFE, .splitIn = false,
+         .exp_data_their_address = ap_uint<128>("0x0A000002"), .exp_data_their_port = 0xC106, .exp_data_my_port = 0x12B7, .exp_data_length = 1104, .exp_ctrl_their_address = 0, .exp_ctrl_their_port = 0, .exp_ctrl_my_port = 0, .exp_ctrl_length = 0, .exp_ecn = false},
+        {.name = "SPLIT 28 all ones CE", .their_address = ap_uint<128>("0x0A000002"), .their_port = 0xC107, .my_port = 0x12B7, .length = 1108, .tos = 0xFF, .splitIn = false,
+         .exp_data_their_address = ap_uint<128>("0x0A000002"), .exp_data_their_port = 0xC107, .exp_data_my_port = 0x12B7, .exp_data_length = 1108, .exp_ctrl_their_address = 0, .exp_ctrl_their_port = 0, .exp_ctrl_my_port = 0, .exp_ctrl_length = 0, .exp_ecn = true},
+        {.name = "SPLIT 29 DSCP 46 ECT(1)", .their_address = ap_uint<128>("0x0A000002"), .their_port = 0xC108, .my_port = 0x12B7, .length = 1112, .tos = 0xB9, .splitIn = false,
+         .exp_data_their_address = ap_uint<128>("0x0A000002"), .exp_data_their_port = 0xC108, .exp_data_my_port = 0x12B7, .exp_data_length = 1112, .exp_ctrl_their_address = 0, .exp_ctrl_their_port = 0, .exp_ctrl_my_port = 0, .exp_ctrl_length = 0, .exp_ecn = false},
+        // the control path gets the TOS unchanged, CE included (a CE marked SACK / NACK / probe is not a SACK trigger)
+        {.name = "SPLIT 30 ctrl CE", .their_address = ap_uint<128>("0x0A000002"), .their_port = 0xC110, .my_port = 0x12B7, .length = 52, .tos = 0xBB, .splitIn = true,
+         .exp_data_their_address = 0, .exp_data_their_port = 0, .exp_data_my_port = 0, .exp_data_length = 0, .exp_ctrl_their_address = ap_uint<128>("0x0A000002"), .exp_ctrl_their_port = 0xC110, .exp_ctrl_my_port = 0x12B7, .exp_ctrl_length = 52},
     };
 } // namespace
 
