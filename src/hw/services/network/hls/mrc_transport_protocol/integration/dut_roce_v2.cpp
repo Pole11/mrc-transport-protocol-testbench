@@ -20,6 +20,7 @@ void rocev2_top(stream<net_axis<DATA_WIDTH> >& s_axis_rx_data, stream<net_axis<D
                 stream<memCmd>& m_axis_mem_write_cmd, stream<memCmd>& m_axis_mem_read_cmd,
                 stream<net_axis<DATA_WIDTH> >& m_axis_mem_write_data, stream<net_axis<DATA_WIDTH> >& s_axis_mem_read_data,
                 stream<qpContext>& s_axis_qp_interface, stream<ifConnReq>& s_axis_qp_conn_interface, ap_uint<128> local_ip_address,
+                ap_uint<16> local_udp_port,
 #ifdef DBG_IBV
                 stream<psnPkg>& m_axis_dbg_0, stream<psnPkg>& m_axis_dbg_1, stream<psnPkg>& m_axis_dbg_2,
 #endif
@@ -64,7 +65,7 @@ namespace
         void tickOneCycle()
         {
             rocev2_top(rx_data, tx_data, sq_meta, ack_meta, imm_meta, mem_write_cmd, mem_read_cmd, mem_write_data, mem_read_data,
-                       qp_interface, conn_interface, 0x0A000001,
+                       qp_interface, conn_interface, 0x0A000001, RDMA_DEFAULT_PORT,
 #ifdef DBG_IBV
                        dbg_0, dbg_1, dbg_2,
 #endif

@@ -667,7 +667,7 @@ namespace
                   .after_cycles = BACK_TO_BACK}),
         WRITE_TC({.name = "MRC_RDMA_WRITE_LAST 15c", .opcode = MRC_RDMA_WRITE_LAST, .p_key = 0xFFFF, .dqp = RSP_QP_0, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_0+54,
                   .rqmsn = 0, .msn = 36, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0x86000+2*PMTU, .r_key = RKEY, .dmalen = 2*PMTU+50, .immDt = 0x00000000, .payload = buildWritePayload(50,0x42),
-                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_0+47, .exp_ack_msn = 35, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = BACK_TO_BACK}),
+                  .exp_accepted = true, .exp_ack = false, .exp_cack_psn = 0, .exp_ack_msn = 0, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = BACK_TO_BACK}), // AR out of order: no Transport ACK until cack covers it (6.3.1 rule 4), a SACK instead
         // for ackmap
         //WRITE_TC({.name = "MRC_RDMA_WRITE_FIRST 15d", .opcode = MRC_RDMA_WRITE_FIRST, .p_key = 0xFFFF, .dqp = RSP_QP_0, .a = 0, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_0+48,
         //          .rqmsn = 0, .msn = 35, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0x82000, .r_key = RKEY, .dmalen = 3*PMTU+100, .immDt = 0x00000000, .payload = buildWritePayload(PMTU,0x43),
@@ -678,7 +678,7 @@ namespace
                   .exp_accepted = true, .exp_ack = false, .exp_cack_psn = 0, .exp_ack_msn = 0, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = BACK_TO_BACK}),
         WRITE_TC({.name = "MRC_RDMA_WRITE_LAST 15e", .opcode = MRC_RDMA_WRITE_LAST, .p_key = 0xFFFF, .dqp = RSP_QP_0, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_0+51,
                   .rqmsn = 0, .msn = 35, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0x82000+3*PMTU, .r_key = RKEY, .dmalen = 3*PMTU+100, .immDt = 0x00000000, .payload = buildWritePayload(100,0x44),
-                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_0+48, .exp_ack_msn = 35, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = BACK_TO_BACK}),
+                  .exp_accepted = true, .exp_ack = false, .exp_cack_psn = 0, .exp_ack_msn = 0, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = BACK_TO_BACK}), // AR out of order: no Transport ACK until cack covers it (6.3.1 rule 4), a SACK instead
         WRITE_TC({.name = "MRC_RDMA_WRITE_FIRST 15f", .opcode = MRC_RDMA_WRITE_FIRST, .p_key = 0xFFFF, .dqp = RSP_QP_0, .a = 0, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_0+52,
                   .rqmsn = 0, .msn = 36, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0x86000, .r_key = RKEY, .dmalen = 2*PMTU+50, .immDt = 0x00000000, .payload = buildWritePayload(PMTU,0x45),
                   .exp_accepted = true, .exp_ack = false, .exp_cack_psn = 0, .exp_ack_msn = 0, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = BACK_TO_BACK}),
@@ -699,7 +699,7 @@ namespace
         //          .exp_accepted = true, .exp_ack = false, .exp_cack_psn = 0, .exp_ack_msn = 0, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = BACK_TO_BACK}),
         WRITE_TC({.name = "MRC_RDMA_WRITE_ONLY 16b", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_0, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_0+182,
                   .rqmsn = 0, .msn = 37, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0x83100, .r_key = RKEY, .dmalen = 64, .immDt = 0x00000000, .payload = buildWritePayload(64,0x1B),
-                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_0+54, .exp_ack_msn = 37, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = BACK_TO_BACK}),
+                  .exp_accepted = true, .exp_ack = false, .exp_cack_psn = 0, .exp_ack_msn = 0, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = BACK_TO_BACK}), // AR out of order: no Transport ACK until cack covers it (6.3.1 rule 4), a SACK instead
         WRITE_TC({.name = "MRC_RDMA_WRITE_ONLY 16c", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_0, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_0+183,
                   .rqmsn = 0, .msn = 38, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0x83200, .r_key = RKEY, .dmalen = 64, .immDt = 0x00000000, .payload = buildWritePayload(64,0xEE),
                   .exp_accepted = false, .exp_ack = false, .exp_cack_psn = 0, .exp_ack_msn = 0, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = DRAIN}),
@@ -758,7 +758,7 @@ namespace
         // (like 16b), the ACK request also stays pending (prevAr) until 0xFFFFFB..0x000001 arrive
         WRITE_TC({.name = "MRC_RDMA_WRITE_ONLY 20a", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_2, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = 0x000002,
                   .rqmsn = 0, .msn = 0, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0x78000, .r_key = RKEY, .dmalen = 64, .immDt = 0x00000000, .payload = buildWritePayload(64,0x25),
-                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = 0xFFFFFA, .exp_ack_msn = 0, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = DRAIN}),                
+                  .exp_accepted = true, .exp_ack = false, .exp_cack_psn = 0, .exp_ack_msn = 0, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = DRAIN}), // AR out of order: no Transport ACK until cack covers it (6.3.1 rule 4), a SACK instead
         // QP 0x10, fresh (epsn FIRST_RX_PSN_3). Write with Immediate: TSETH + ImmDt layout, non-zero immDt / RQMSN,
         // LAST_IMM ahead of a hole (stale ACK), the hole closed by an a = 0 FIRST (prevAr ACK), then a duplicate LAST_IMM
         WRITE_TC({.name = "MRC_RDMA_WRITE_ONLY_IMM 21a", .opcode = MRC_RDMA_WRITE_ONLY_IMM, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 1, .psn = FIRST_RX_PSN_3+0,
@@ -772,7 +772,7 @@ namespace
                   .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+2, .exp_ack_msn = 2, .exp_syndrome = 0x00, .exp_imm = {0x12345678}, .after_cycles = BACK_TO_BACK}),
         WRITE_TC({.name = "MRC_RDMA_WRITE_LAST_IMM 21d", .opcode = MRC_RDMA_WRITE_LAST_IMM, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+4,
                   .rqmsn = 3, .msn = 2, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0x92000+PMTU, .r_key = RKEY, .dmalen = PMTU+64, .immDt = 0x0BADF00D, .payload = buildWritePayload(64,0x34),
-                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+2, .exp_ack_msn = 2, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = BACK_TO_BACK}),
+                  .exp_accepted = true, .exp_ack = false, .exp_cack_psn = 0, .exp_ack_msn = 0, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = BACK_TO_BACK}), // AR out of order: no Transport ACK until cack covers it (6.3.1 rule 4), a SACK instead
         WRITE_TC({.name = "MRC_RDMA_WRITE_FIRST 21e", .opcode = MRC_RDMA_WRITE_FIRST, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 0, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+3,
                   .rqmsn = 3, .msn = 2, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0x92000, .r_key = RKEY, .dmalen = PMTU+64, .immDt = 0x00000000, .payload = buildWritePayload(PMTU,0x35),
                   .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+4, .exp_ack_msn = 3, .exp_syndrome = 0x00, .exp_imm = {0x0BADF00D}, .after_cycles = BACK_TO_BACK}),
@@ -794,7 +794,7 @@ namespace
                   .exp_accepted = false, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+6, .exp_ack_msn = 4, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = BACK_TO_BACK}),
         WRITE_TC({.name = "MRC_RDMA_WRITE_LAST 22d", .opcode = MRC_RDMA_WRITE_LAST, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+8,
                   .rqmsn = 0, .msn = 4, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0x94000+PMTU, .r_key = RKEY, .dmalen = PMTU+32, .immDt = 0x00000000, .payload = buildWritePayload(32,0x43),
-                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+6, .exp_ack_msn = 4, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = BACK_TO_BACK}),
+                  .exp_accepted = true, .exp_ack = false, .exp_cack_psn = 0, .exp_ack_msn = 0, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = BACK_TO_BACK}), // AR out of order: no Transport ACK until cack covers it (6.3.1 rule 4), a SACK instead
         WRITE_TC({.name = "MRC_RDMA_WRITE_FIRST 22e", .opcode = MRC_RDMA_WRITE_FIRST, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 0, .R = 0, .rtx = 1, .ts = 0, .psn = FIRST_RX_PSN_3+7,
                   .rqmsn = 0, .msn = 4, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0x94000, .r_key = RKEY, .dmalen = PMTU+32, .immDt = 0x00000000, .payload = buildWritePayload(PMTU,0x44),
                   .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+8, .exp_ack_msn = 5, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = BACK_TO_BACK}),
@@ -833,7 +833,7 @@ namespace
         // three messages and releases both ImmDt from the same packet, in RQMSN order
         WRITE_TC({.name = "MRC_RDMA_WRITE_ONLY_IMM 25a", .opcode = MRC_RDMA_WRITE_ONLY_IMM, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+17,
                   .rqmsn = 6, .msn = 12, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0x9A000, .r_key = RKEY, .dmalen = 64, .immDt = 0x66666666, .payload = buildWritePayload(64,0x71),
-                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+15, .exp_ack_msn = 11, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = BACK_TO_BACK}),
+                  .exp_accepted = true, .exp_ack = false, .exp_cack_psn = 0, .exp_ack_msn = 0, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = BACK_TO_BACK}), // AR out of order: no Transport ACK until cack covers it (6.3.1 rule 4), a SACK instead
         WRITE_TC({.name = "MRC_RDMA_WRITE_ONLY_IMM 25b", .opcode = MRC_RDMA_WRITE_ONLY_IMM, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 0, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+18,
                   .rqmsn = 7, .msn = 13, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0x9B000, .r_key = RKEY, .dmalen = 64, .immDt = 0x77777777, .payload = buildWritePayload(64,0x72),
                   .exp_accepted = true, .exp_ack = false, .exp_cack_psn = 0, .exp_ack_msn = 0, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = BACK_TO_BACK}),
@@ -867,7 +867,7 @@ namespace
                   .exp_accepted = false, .exp_ack = false, .exp_cack_psn = 0, .exp_ack_msn = 0, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = DRAIN}),
         WRITE_TC({.name = "MRC_RDMA_WRITE_ONLY 28b", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x103,
                   .rqmsn = 0, .msn = 2, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xA2000, .r_key = RKEY, .dmalen = 64, .immDt = 0, .payload = buildWritePayload(64,0x92),
-                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x101, .exp_ack_msn = 2, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = DRAIN}),
+                  .exp_accepted = true, .exp_ack = false, .exp_cack_psn = 0, .exp_ack_msn = 0, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = DRAIN}), // AR out of order: no Transport ACK until cack covers it (6.3.1 rule 4), a SACK instead
         
         // invalid QPs are silently dropped: 0x110 is beyond MAX_QPS (it aliases QP 0x10, PSN inside its window),
         // 0x20 was never set up (zero state: epsn 0, PSN 0 would be accepted)
@@ -900,7 +900,7 @@ namespace
                   .exp_accepted = true, .exp_ack = true, .exp_cack_psn = 1, .exp_ack_msn = 2, .exp_syndrome = 0x00, .exp_imm = {0xB0000001}, .after_cycles = DRAIN}),
         WRITE_TC({.name = "MRC_RDMA_WRITE_ONLY_IMM 31b", .opcode = MRC_RDMA_WRITE_ONLY_IMM, .p_key = 0xFFFF, .dqp = REQ_QP_0, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = 3,
                   .rqmsn = 33, .msn = 3, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xB7000, .r_key = RKEY, .dmalen = 64, .immDt = 0xB0000021, .payload = buildWritePayload(64,0xA7),
-                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = 1, .exp_ack_msn = 2, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = DRAIN}),
+                  .exp_accepted = true, .exp_ack = false, .exp_cack_psn = 0, .exp_ack_msn = 0, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = DRAIN}), // AR out of order: no Transport ACK until cack covers it (6.3.1 rule 4), a SACK instead
         WRITE_TC({.name = "MRC_RDMA_WRITE_ONLY_IMM 31c", .opcode = MRC_RDMA_WRITE_ONLY_IMM, .p_key = 0xFFFF, .dqp = REQ_QP_0, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = 4,
                   .rqmsn = 34, .msn = 4, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xB8000, .r_key = RKEY, .dmalen = 64, .immDt = 0xB0000022, .payload = buildWritePayload(64,0xA8),
                   .exp_accepted = false, .exp_ack = true, .exp_cack_psn = 4, .exp_ack_msn = 2, .exp_syndrome = 0x61, .exp_imm = {}, .after_cycles = DRAIN}),
@@ -918,7 +918,7 @@ namespace
                   .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x201, .exp_ack_msn = 2, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = DRAIN}),
         WRITE_TC({.name = "MRC_RDMA_WRITE_ONLY_IMM 32c", .opcode = MRC_RDMA_WRITE_ONLY_IMM, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x203,
                   .rqmsn = 3, .msn = 3, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xC3000, .r_key = RKEY, .dmalen = 64, .immDt = 0xD0000003, .payload = buildWritePayload(64,0xB3),
-                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x201, .exp_ack_msn = 2, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = DRAIN}),
+                  .exp_accepted = true, .exp_ack = false, .exp_cack_psn = 0, .exp_ack_msn = 0, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = DRAIN}), // AR out of order: no Transport ACK until cack covers it (6.3.1 rule 4), a SACK instead
         WRITE_TC({.name = "MRC_RDMA_WRITE_ONLY_IMM 32d", .opcode = MRC_RDMA_WRITE_ONLY_IMM, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x202,
                   .rqmsn = 2, .msn = 2, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xC4000, .r_key = RKEY, .dmalen = 64, .immDt = 0xD0000002, .payload = buildWritePayload(64,0xB4),
                   .exp_accepted = false, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x202, .exp_ack_msn = 2, .exp_syndrome = 0x63, .exp_imm = {}, .after_cycles = DRAIN}),

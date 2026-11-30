@@ -14,16 +14,19 @@
 #include "mrc_transport_protocol/rx/rx_ibh_fsm.hpp"
 
 // it receives:
-// 1. metadata          (op_code, partition_key, dest_qp, psn, validPSN, numPkg, ackReq, rtx, ts, msnInc, immInc, cack)
-// 2. exhMetaFifo       (numPkg, rqmsn: METH RQMSN, checked against the head on WriteIMMs)
-// 3. stateTable_rsp    (epsn, oldest_outstanding_psn (is it useful?), max_forward (is it useful?), retryCounter, bitmap, lastmap, immmap, prevAr, rqmsn = head)
+// 1. metadata          (op_code, partition_key, dest_qp, psn, validPSN, numPkg, ar = BTH.a, rtx, ts)
+// 2. udpInfoIn         (length, entropy, ecn of the request)
+// 3. exhMetaFifo       (numPkg, rqmsn: METH RQMSN, checked against the head on WriteIMMs, txTimestamp: TSETH, reflected in the SACK)
+// 4. probeIn           (qpn, probeId, entropy, txTimestamp): Reliability Probes, answered with a SACK pr = 1
+// 5. stateTable_rsp    (epsn, bitmap, lastmap, immmap, prevAr, maxRcvPsn, lowestUnsackedPsn, rcvdBytes, sackTriggerCnt, rqmsn = head, recvs)
 // it outputs:
-// 1. stateTable_upd_req        (qpn, epsn, retryCounter, isResponse, write, bitmap, lastmap, immmap, prevAr, rqmsn = head + immInc, error)
-// 2. metaOut                   (op_code, partition_key, dest_qp, psn, validPSN, numPkg, ackReq, rtx, ts, msnInc, immInc, cack, rqmsnHead = head before the packet)
+// 1. stateTable_upd_req        (qpn, epsn, bitmap, lastmap, immmap, prevAr, maxRcvPsn, lowestUnsackedPsn, rcvdBytes, sackTriggerCnt, rqmsn = head + immInc, error)
+// 2. metaOut                   (ibhMeta in, plus msnInc, immInc, cack, ackReq = Transport ACK, sackReq = SACK, rqmsnHead = head before the packet)
 // 3. ibhEventFifo              (qpn, psn, validPsn, isNak, nakCode)
-// 4. ibhDropFifo
-// 5. ibhDropMetaFifo           (isDrop, ackOnly)
-// 6. regInvalidPsnDropCount
+// 4. sackOut                   (qpn, cack, ackPsnOffset, sackOffset, sackBitmap, entropy, m, pr, rtx, txTimestamp, oooCount, rcvdBytes)
+// 5. ibhDropFifo
+// 6. ibhDropMetaFifo           (isDrop, ackOnly)
+// 7. regInvalidPsnDropCount
 
 namespace
 {
@@ -39,10 +42,11 @@ namespace
         uint16_t partition_key;
         uint32_t dest_qp;   // 24 bits
         uint32_t psn;       // 24 bits
-        bool ackReq;
+        bool ar;            // BTH.a
         bool rtx;
         bool ts;
-        uint16_t udp_len;   // input: udpLenIn
+        bool ecn;           // input: udpInfoIn.ecn (IP ECN = CE)
+        uint16_t udp_len;   // input: udpInfoIn.length
         uint16_t rqmsn; // input: exhMetaFifo, METH RQMSN (only checked on WriteIMMs)
 
         // input: state of dest_qp in the state table, written before the packet (like a QP setup) if preload
@@ -78,9 +82,11 @@ namespace
         bool exp_metaOut;
         uint8_t exp_msnInc;
         uint8_t exp_immInc;
-        bool exp_ackReq;
+        bool exp_sackReq;           // Reliability SACK (7.5.2). A SACK is expected on sackOut for exp_sackReq, and for every duplicate
+        bool exp_ackReq;            // Transport ACK (6.3.1): AR packet covered by cack, or the last hole before max_rcv_psn closed with an AR pending
         uint32_t exp_cack;
-        uint32_t exp_sackOffset;    // only checked when exp_ackReq
+        // expected: sackOut (cack = exp_cack, or exp_event_psn for a duplicate; bitmap derived from exp_bitmap and exp_sackOffset)
+        uint32_t exp_sackOffset;
         uint32_t exp_oooCount;
 
         // expected: ibhEventFifo (duplicates: an ACK with epsn - 1; WriteIMM beyond max_wimm_inflight: a NAK Invalid Request with psn)
@@ -101,13 +107,15 @@ namespace
         hls::stream<psnPkg>         m_axis_dbg;
 #endif
         hls::stream<ibhMeta>        metaIn;
-        hls::stream<ap_uint<16> >   udpLenIn;
+        hls::stream<rxUdpInfo>      udpInfoIn;
         hls::stream<exhMeta>        exhMetaFifo;
+        hls::stream<probeEvent>     probeIn;
         hls::stream<rxStateRsp>     stateTable_rsp;
 
         hls::stream<rxStateReq>     stateTable_upd_req;
         hls::stream<ibhMeta>        metaOut;
         hls::stream<ackEvent>       ibhEventFifo;
+        hls::stream<sackEvent>      sackOut;
         hls::stream<bool>           ibhDropFifo;
         hls::stream<fwdPolicy>      ibhDropMetaFifo;
         //hls::stream<ap_uint<16> >   stateTableInv;
@@ -125,12 +133,14 @@ namespace
                 m_axis_dbg,
     #endif
                 metaIn,
-                udpLenIn,
+                udpInfoIn,
                 exhMetaFifo,
+                probeIn,
                 stateTable_rsp,
                 stateTable_upd_req,
                 metaOut,
                 ibhEventFifo,
+                sackOut,
                 ibhDropFifo,
                 ibhDropMetaFifo,
                 //stateTableInv,
@@ -166,7 +176,7 @@ namespace
 
     ibhMeta buildIbhMeta(const IbhFsmTestCase& testCase)
     {
-        return ibhMeta(testCase.op_code, testCase.partition_key, testCase.dest_qp, testCase.psn, true, testCase.ackReq, testCase.rtx, testCase.ts);
+        return ibhMeta(testCase.op_code, testCase.partition_key, testCase.dest_qp, testCase.psn, true, testCase.ar, testCase.rtx, testCase.ts);
     }
 
     rxStateRsp buildRxStateRsp(const IbhFsmTestCase& testCase)
@@ -191,8 +201,26 @@ namespace
         return state;
     }
 
+    // per-row values that only travel through the module: every row has different ones
+    uint32_t rowEntropy(size_t i)   { return 0xE0000000u | (0x100u * i) | 0xC0u; }
+    uint16_t rowTimestamp(size_t i) { return 0x7000 + i; }
+
+    // SACK bitmap from the state after the packet (7.5.2.2): bit i = PSN cack + sackOffset + i,
+    // cack and everything before it received, cack + 1 + j received if bit j of the window bitmap is set
+    ap_uint<64> expectedSackBitmap(const ap_uint<MRC_MPR>& bitmap, uint32_t sackOffset)
+    {
+        ap_uint<64> b = 0;
+        for (int i = 0; i < 64; i++) {
+            const uint32_t k = sackOffset + i; // distance from cack
+            b[i] = (k == 0) || (k <= MRC_MPR && bitmap[k - 1]);
+        }
+        return b;
+    }
+
+    int popcount(const ap_uint<MRC_MPR>& b) { int n = 0; for (int i = 0; i < MRC_MPR; i++) n += b[i]; return n; }
+
     // head: RQMSN head of dest_qp in the state table before the packet
-    bool checkIbhFsm(RxIbhFsmTestBench& tb, const IbhFsmTestCase& tc, uint16_t head)
+    bool checkIbhFsm(RxIbhFsmTestBench& tb, const IbhFsmTestCase& tc, uint16_t head, uint32_t entropy, uint16_t txTimestamp)
     {
         bool returnValue = true;
         auto fail = [&](const std::string& msg) {
@@ -235,15 +263,37 @@ namespace
             expect("metaOut.psn",           m.psn,           tc.psn);
             expect("metaOut.validPSN",      m.validPSN,      true);
             expect("metaOut.numPkg",        m.numPkg,        1);
+            expect("metaOut.ar",            m.ar,            tc.ar);
             expect("metaOut.rtx",           m.rtx,           tc.rtx);
             expect("metaOut.ts",            m.ts,            tc.ts);
             expect("metaOut.msnInc",        m.msnInc,        tc.exp_msnInc);
             expect("metaOut.immInc",        m.immInc,        tc.exp_immInc);
+            expect("metaOut.sackReq",       m.sackReq,       tc.exp_sackReq);
             expect("metaOut.ackReq",        m.ackReq,        tc.exp_ackReq);
             expect("metaOut.cack",          m.cack,          tc.exp_cack);
-            expect("metaOut.oooCount",      m.oooCount,      tc.exp_oooCount);
             expect("metaOut.rqmsnHead",     m.rqmsnHead,     head); // imm_table completes immInc ImmDts from here
-            if (tc.exp_ackReq) expect("metaOut.sackOffset", m.sackOffset, tc.exp_sackOffset);
+        }
+
+        // sackOut: accepted packets with sackReq, and every duplicate (6.3.1 rule 5)
+        const bool duplicate = tc.exp_event && tc.exp_ackOnly;
+        const bool exp_sack  = (tc.exp_metaOut && tc.exp_sackReq) || duplicate;
+        expect("sackOut count", tb.sackOut.size(), exp_sack ? 1 : 0);
+        if (exp_sack && !tb.sackOut.empty()) {
+            const sackEvent e = tb.sackOut.read();
+            const uint32_t cack = duplicate ? tc.exp_event_psn : tc.exp_cack;
+            expect("sack.qpn",          e.qpn,          tc.dest_qp);
+            expect("sack.cack",         e.cack,         cack);
+            expect("sack.ackPsnOffset", e.ackPsnOffset, (tc.psn - cack) & 0xFFFF);
+            expect("sack.sackOffset",   e.sackOffset,   tc.exp_sackOffset);
+            expect("sack.sackBitmap",   e.sackBitmap,   expectedSackBitmap(tc.exp_bitmap, tc.exp_sackOffset));
+            expect("sack.entropy",      e.entropy,      entropy);
+            expect("sack.m",            e.m,            tc.ecn ? SACK_M_SKIP : SACK_M_NONE);
+            expect("sack.pr",           e.pr,           false);
+            expect("sack.rtx",          e.rtx,          tc.rtx);
+            expect("sack.txTimestamp",  e.txTimestamp,  txTimestamp);
+            expect("sack.oooCount",     e.oooCount,     tc.exp_oooCount);
+            expect("sack.oooCount = popcount(bitmap)", e.oooCount, popcount(tc.exp_bitmap));
+            expect("sack.rcvdBytes",    e.rcvdBytes,    (tc.exp_rcvdBytes + 255) >> 8); // 256 B units, rounded up
         }
 
         // ibhEventFifo: duplicates (ACK with epsn - 1) and WriteIMMs beyond max_wimm_inflight (NAK Invalid Request with psn)
@@ -272,15 +322,16 @@ namespace
         if (!tb.metaIn.empty())         fail("metaIn not consumed");
         if (!tb.exhMetaFifo.empty())    fail("exhMetaFifo not consumed");
         if (!tb.stateTable_rsp.empty()) fail("stateTable_rsp not consumed");
-        if (!tb.udpLenIn.empty())       fail("udpLenIn not consumed");
+        if (!tb.udpInfoIn.empty())      fail("udpInfoIn not consumed");
 
         // whatever is left must not leak into the next test case
         while (!tb.metaOut.empty())         tb.metaOut.read();
         while (!tb.ibhEventFifo.empty())    tb.ibhEventFifo.read();
+        while (!tb.sackOut.empty())         tb.sackOut.read();
         while (!tb.ibhDropFifo.empty())     tb.ibhDropFifo.read();
         while (!tb.ibhDropMetaFifo.empty()) tb.ibhDropMetaFifo.read();
         while (!tb.metaIn.empty())          tb.metaIn.read();
-        while (!tb.udpLenIn.empty())        tb.udpLenIn.read();
+        while (!tb.udpInfoIn.empty())       tb.udpInfoIn.read();
         while (!tb.exhMetaFifo.empty())     tb.exhMetaFifo.read();
         while (!tb.stateTable_rsp.empty())  tb.stateTable_rsp.read();
         tb.reads = 0;
@@ -302,47 +353,48 @@ namespace
     // rows: designated initializers in the order of IbhFsmTestCase, a field that is not listed is 0 / false.
     // one line per group: packet, preloaded state, expected state write, expected metaOut, expected event and drop
     const IbhFsmTestCase ibhFsmTestCases[] = {
-        {.name = "IBH FSM 01 in order ONLY a", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 1, .psn = 0x100, .ackReq = true, .udp_len = 1080,
+        {.name = "IBH FSM 01 in order ONLY a", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 1, .psn = 0x100, .ar = true, .udp_len = 1080,
          .preload = true, .epsn = 0x100,
          .exp_write = true, .exp_epsn = 0x101, .exp_maxRcvPsn = 0x100, .exp_lowestUnsackedPsn = 0x140, .exp_rcvdBytes = 1120,
-         .exp_metaOut = true, .exp_msnInc = 1, .exp_ackReq = true, .exp_cack = 0x100},
+         .exp_metaOut = true, .exp_msnInc = 1, .exp_sackReq = true, .exp_ackReq = true, .exp_cack = 0x100},
         {.name = "IBH FSM 02 in order ONLY rtx", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0x1234, .dest_qp = 1, .psn = 0x101, .rtx = true, .ts = true, .udp_len = 1080,
          .exp_write = true, .exp_epsn = 0x102, .exp_maxRcvPsn = 0x101, .exp_lowestUnsackedPsn = 0x141, .exp_rcvdBytes = 2240,
-         .exp_metaOut = true, .exp_msnInc = 1, .exp_ackReq = true, .exp_cack = 0x101},
-        {.name = "IBH FSM 03 ahead +3 LAST a", .op_code = MRC_RDMA_WRITE_LAST, .partition_key = 0xFFFF, .dest_qp = 1, .psn = 0x105, .ackReq = true, .udp_len = 1080,
+         .exp_metaOut = true, .exp_msnInc = 1, .exp_sackReq = true, .exp_cack = 0x101},
+        {.name = "IBH FSM 03 ahead +3 LAST a", .op_code = MRC_RDMA_WRITE_LAST, .partition_key = 0xFFFF, .dest_qp = 1, .psn = 0x105, .ar = true, .udp_len = 1080,
          .exp_write = true, .exp_epsn = 0x102, .exp_bitmap = BIT(3), .exp_lastmap = BIT(3), .exp_prevAr = true, .exp_maxRcvPsn = 0x105, .exp_lowestUnsackedPsn = 0x141, .exp_rcvdBytes = 3360,
-         .exp_metaOut = true, .exp_msnInc = 0, .exp_ackReq = true, .exp_cack = 0x101, .exp_oooCount = 1},
+         .exp_metaOut = true, .exp_msnInc = 0, .exp_sackReq = true, .exp_cack = 0x101, .exp_oooCount = 1},
         {.name = "IBH FSM 04 ahead +1 FIRST", .op_code = MRC_RDMA_WRITE_FIRST, .partition_key = 0xFFFF, .dest_qp = 1, .psn = 0x103, .udp_len = 1080,
          .exp_write = true, .exp_epsn = 0x102, .exp_bitmap = BIT(1)|BIT(3), .exp_lastmap = BIT(3), .exp_prevAr = true, .exp_maxRcvPsn = 0x105, .exp_lowestUnsackedPsn = 0x103, .exp_rcvdBytes = 4480, .exp_sackTriggerCnt = 1036,
          .exp_metaOut = true, .exp_msnInc = 0, .exp_cack = 0x101, .exp_oooCount = 2},
         {.name = "IBH FSM 05 ahead +2 MIDDLE", .op_code = MRC_RDMA_WRITE_MIDDLE, .partition_key = 0xFFFF, .dest_qp = 1, .psn = 0x104, .udp_len = 1080,
          .exp_write = true, .exp_epsn = 0x102, .exp_bitmap = BIT(1)|BIT(2)|BIT(3), .exp_lastmap = BIT(3), .exp_prevAr = true, .exp_maxRcvPsn = 0x105, .exp_lowestUnsackedPsn = 0x103, .exp_rcvdBytes = 5600, .exp_sackTriggerCnt = 2072,
          .exp_metaOut = true, .exp_msnInc = 0, .exp_cack = 0x101, .exp_oooCount = 3},
-        {.name = "IBH FSM 06 duplicate in window", .op_code = MRC_RDMA_WRITE_MIDDLE, .partition_key = 0xFFFF, .dest_qp = 1, .psn = 0x104, .ackReq = true, .udp_len = 1080,
+        {.name = "IBH FSM 06 duplicate in window", .op_code = MRC_RDMA_WRITE_MIDDLE, .partition_key = 0xFFFF, .dest_qp = 1, .psn = 0x104, .ar = true, .udp_len = 1080,
          .exp_write = true, .exp_epsn = 0x102, .exp_bitmap = BIT(1)|BIT(2)|BIT(3), .exp_lastmap = BIT(3), .exp_prevAr = true, .exp_maxRcvPsn = 0x105, .exp_lowestUnsackedPsn = 0x141, .exp_rcvdBytes = 6720,
+         .exp_oooCount = 3,
          .exp_event = true, .exp_event_psn = 0x101, .exp_drop = true, .exp_ackOnly = true, .exp_regInvalidPsnDropCount = 1},
         {.name = "IBH FSM 07 hole filled", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 1, .psn = 0x102, .udp_len = 1080,
          .exp_write = true, .exp_epsn = 0x106, .exp_maxRcvPsn = 0x105, .exp_lowestUnsackedPsn = 0x145, .exp_rcvdBytes = 7840,
-         .exp_metaOut = true, .exp_msnInc = 2, .exp_ackReq = true, .exp_cack = 0x105,
+         .exp_metaOut = true, .exp_msnInc = 2, .exp_sackReq = true, .exp_ackReq = true, .exp_cack = 0x105,
          .exp_regInvalidPsnDropCount = 1},
-        {.name = "IBH FSM 08 behind by 1", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 1, .psn = 0x105, .ackReq = true, .udp_len = 1080,
+        {.name = "IBH FSM 08 behind by 1", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 1, .psn = 0x105, .ar = true, .udp_len = 1080,
          .exp_write = true, .exp_epsn = 0x106, .exp_maxRcvPsn = 0x105, .exp_lowestUnsackedPsn = 0x145, .exp_rcvdBytes = 8960,
          .exp_event = true, .exp_event_psn = 0x105, .exp_drop = true, .exp_ackOnly = true, .exp_regInvalidPsnDropCount = 2},
-        {.name = "IBH FSM 09 far behind", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 1, .psn = 0x6, .ackReq = true, .udp_len = 1080,
+        {.name = "IBH FSM 09 far behind", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 1, .psn = 0x6, .ar = true, .udp_len = 1080,
          .exp_write = true, .exp_epsn = 0x106, .exp_maxRcvPsn = 0x105, .exp_lowestUnsackedPsn = 0x145, .exp_rcvdBytes = 10080,
          .exp_event = true, .exp_event_psn = 0x105, .exp_drop = true, .exp_ackOnly = true, .exp_regInvalidPsnDropCount = 3},
-        {.name = "IBH FSM 10 epsn + 128", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 1, .psn = 0x186, .ackReq = true, .udp_len = 1080,
+        {.name = "IBH FSM 10 epsn + 128", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 1, .psn = 0x186, .ar = true, .udp_len = 1080,
          .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 4},
-        {.name = "IBH FSM 11 far ahead", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 1, .psn = 0x500000, .ackReq = true, .udp_len = 1080,
+        {.name = "IBH FSM 11 far ahead", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 1, .psn = 0x500000, .ar = true, .udp_len = 1080,
          .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 5},
-        {.name = "IBH FSM 12 epsn + 127 ONLY a", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 1, .psn = 0x185, .ackReq = true, .udp_len = 1080,
+        {.name = "IBH FSM 12 epsn + 127 ONLY a", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 1, .psn = 0x185, .ar = true, .udp_len = 1080,
          .exp_write = true, .exp_epsn = 0x106, .exp_bitmap = BIT(127), .exp_lastmap = BIT(127), .exp_prevAr = true, .exp_maxRcvPsn = 0x185, .exp_lowestUnsackedPsn = 0x185, .exp_rcvdBytes = 11200,
-         .exp_metaOut = true, .exp_msnInc = 0, .exp_ackReq = true, .exp_cack = 0x105, .exp_sackOffset = 64, .exp_oooCount = 1,
+         .exp_metaOut = true, .exp_msnInc = 0, .exp_sackReq = true, .exp_cack = 0x105, .exp_sackOffset = 64, .exp_oooCount = 1,
          .exp_regInvalidPsnDropCount = 5},
-        {.name = "IBH FSM 13 QP2 ONLY a", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 2, .psn = 0x200, .ackReq = true, .udp_len = 1080,
+        {.name = "IBH FSM 13 QP2 ONLY a", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 2, .psn = 0x200, .ar = true, .udp_len = 1080,
          .preload = true, .epsn = 0x200, .recvs = 2,
          .exp_write = true, .exp_epsn = 0x201, .exp_maxRcvPsn = 0x200, .exp_lowestUnsackedPsn = 0x240, .exp_rcvdBytes = 1120,
-         .exp_metaOut = true, .exp_msnInc = 1, .exp_ackReq = true, .exp_cack = 0x200,
+         .exp_metaOut = true, .exp_msnInc = 1, .exp_sackReq = true, .exp_ackReq = true, .exp_cack = 0x200,
          .exp_regInvalidPsnDropCount = 5},
         {.name = "IBH FSM 14 QP2 ONLY IMM", .op_code = MRC_RDMA_WRITE_ONLY_IMM, .partition_key = 0xFFFF, .dest_qp = 2, .psn = 0x201, .udp_len = 1080, .rqmsn = 1,
          .exp_write = true, .exp_epsn = 0x202, .exp_maxRcvPsn = 0x201, .exp_lowestUnsackedPsn = 0x240, .exp_rcvdBytes = 2240, .exp_sackTriggerCnt = 1032, .exp_rqmsn = 2,
@@ -352,9 +404,9 @@ namespace
          .exp_write = true, .exp_epsn = 0x203, .exp_maxRcvPsn = 0x202, .exp_lowestUnsackedPsn = 0x240, .exp_rcvdBytes = 3360, .exp_sackTriggerCnt = 2064, .exp_rqmsn = 3, .exp_recvsUsed = 2,
          .exp_metaOut = true, .exp_msnInc = 1, .exp_immInc = 1, .exp_cack = 0x202,
          .exp_regInvalidPsnDropCount = 5},
-        {.name = "IBH FSM 16 QP1 again", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 1, .psn = 0x106, .ackReq = true, .udp_len = 1080,
+        {.name = "IBH FSM 16 QP1 again", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 1, .psn = 0x106, .ar = true, .udp_len = 1080,
          .exp_write = true, .exp_epsn = 0x107, .exp_bitmap = BIT(126), .exp_lastmap = BIT(126), .exp_prevAr = true, .exp_maxRcvPsn = 0x185, .exp_lowestUnsackedPsn = 0x185, .exp_rcvdBytes = 12320,
-         .exp_metaOut = true, .exp_msnInc = 1, .exp_ackReq = true, .exp_cack = 0x106, .exp_sackOffset = 63, .exp_oooCount = 1,
+         .exp_metaOut = true, .exp_msnInc = 1, .exp_sackReq = true, .exp_ackReq = true, .exp_cack = 0x106, .exp_sackOffset = 63, .exp_oooCount = 1,
          .exp_regInvalidPsnDropCount = 5},
         {.name = "IBH FSM 17 QP1 AR still pending", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 1, .psn = 0x107, .udp_len = 1080,
          .exp_write = true, .exp_epsn = 0x108, .exp_bitmap = BIT(125), .exp_lastmap = BIT(125), .exp_prevAr = true, .exp_maxRcvPsn = 0x185, .exp_lowestUnsackedPsn = 0x185, .exp_rcvdBytes = 13440, .exp_sackTriggerCnt = 1036,
@@ -379,12 +431,12 @@ namespace
         {.name = "IBH FSM 22 full window", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 4, .psn = 0x1000, .udp_len = 1080,
          .preload = true, .epsn = 0x1000, .bitmap = ALL_BUT_0, .lastmap = ALL_BUT_0, .immmap = ODD_BITS, .prevAr = true, .recvs = 64,
          .exp_write = true, .exp_epsn = 0x1080, .exp_maxRcvPsn = 0x107F, .exp_lowestUnsackedPsn = 0x10BF, .exp_rcvdBytes = 1120, .exp_rqmsn = 65, .exp_recvsUsed = 64,
-         .exp_metaOut = true, .exp_msnInc = 128, .exp_immInc = 64, .exp_ackReq = true, .exp_cack = 0x107F,
+         .exp_metaOut = true, .exp_msnInc = 128, .exp_immInc = 64, .exp_sackReq = true, .exp_ackReq = true, .exp_cack = 0x107F,
          .exp_regInvalidPsnDropCount = 6},
-        {.name = "IBH FSM 23 QP setup again", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 4, .psn = 0x2000, .ackReq = true, .udp_len = 1080,
+        {.name = "IBH FSM 23 QP setup again", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 4, .psn = 0x2000, .ar = true, .udp_len = 1080,
          .preload = true, .epsn = 0x2000,
          .exp_write = true, .exp_epsn = 0x2001, .exp_maxRcvPsn = 0x2000, .exp_lowestUnsackedPsn = 0x2040, .exp_rcvdBytes = 1120, .exp_rqmsn = 1,
-         .exp_metaOut = true, .exp_msnInc = 1, .exp_ackReq = true, .exp_cack = 0x2000,
+         .exp_metaOut = true, .exp_msnInc = 1, .exp_sackReq = true, .exp_ackReq = true, .exp_cack = 0x2000,
          .exp_regInvalidPsnDropCount = 6},
         {.name = "IBH FSM 24 small pkt counts 1KB", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 5, .psn = 0x500, .udp_len = 100,
          .preload = true, .epsn = 0x500,
@@ -397,24 +449,24 @@ namespace
          .exp_regInvalidPsnDropCount = 6},
         {.name = "IBH FSM 26 trigger cnt > thr", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 5, .psn = 0x502, .udp_len = 8000,
          .exp_write = true, .exp_epsn = 0x503, .exp_maxRcvPsn = 0x502, .exp_lowestUnsackedPsn = 0x542, .exp_rcvdBytes = 17220,
-         .exp_metaOut = true, .exp_msnInc = 1, .exp_ackReq = true, .exp_cack = 0x502,
+         .exp_metaOut = true, .exp_msnInc = 1, .exp_sackReq = true, .exp_cack = 0x502,
          .exp_regInvalidPsnDropCount = 6},
         {.name = "IBH FSM 27 rtx triggers SACK", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 5, .psn = 0x503, .rtx = true, .udp_len = 1080,
          .exp_write = true, .exp_epsn = 0x504, .exp_maxRcvPsn = 0x503, .exp_lowestUnsackedPsn = 0x543, .exp_rcvdBytes = 18340,
-         .exp_metaOut = true, .exp_msnInc = 1, .exp_ackReq = true, .exp_cack = 0x503,
+         .exp_metaOut = true, .exp_msnInc = 1, .exp_sackReq = true, .exp_cack = 0x503,
          .exp_regInvalidPsnDropCount = 6},
         {.name = "IBH FSM 28 +10 no AR", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 6, .psn = 0x60A, .udp_len = 1080,
          .preload = true, .epsn = 0x600,
          .exp_write = true, .exp_epsn = 0x600, .exp_bitmap = BIT(10), .exp_lastmap = BIT(10), .exp_maxRcvPsn = 0x60A, .exp_lowestUnsackedPsn = 0x5FF, .exp_rcvdBytes = 1120, .exp_sackTriggerCnt = 1036,
          .exp_metaOut = true, .exp_msnInc = 0, .exp_cack = 0x5FF, .exp_oooCount = 1,
          .exp_regInvalidPsnDropCount = 6},
-        {.name = "IBH FSM 29 +100 AR", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 6, .psn = 0x664, .ackReq = true, .udp_len = 1080,
+        {.name = "IBH FSM 29 +100 AR", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 6, .psn = 0x664, .ar = true, .udp_len = 1080,
          .exp_write = true, .exp_epsn = 0x600, .exp_bitmap = BIT(10)|BIT(100), .exp_lastmap = BIT(10)|BIT(100), .exp_prevAr = true, .exp_maxRcvPsn = 0x664, .exp_lowestUnsackedPsn = 0x63F, .exp_rcvdBytes = 2240,
-         .exp_metaOut = true, .exp_msnInc = 0, .exp_ackReq = true, .exp_cack = 0x5FF, .exp_oooCount = 2,
+         .exp_metaOut = true, .exp_msnInc = 0, .exp_sackReq = true, .exp_cack = 0x5FF, .exp_oooCount = 2,
          .exp_regInvalidPsnDropCount = 6},
-        {.name = "IBH FSM 30 +101 AR right edge", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 6, .psn = 0x665, .ackReq = true, .udp_len = 1080,
+        {.name = "IBH FSM 30 +101 AR right edge", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 6, .psn = 0x665, .ar = true, .udp_len = 1080,
          .exp_write = true, .exp_epsn = 0x600, .exp_bitmap = BIT(10)|BIT(100)|BIT(101), .exp_lastmap = BIT(10)|BIT(100)|BIT(101), .exp_prevAr = true, .exp_maxRcvPsn = 0x665, .exp_lowestUnsackedPsn = 0x665, .exp_rcvdBytes = 3360,
-         .exp_metaOut = true, .exp_msnInc = 0, .exp_ackReq = true, .exp_cack = 0x5FF, .exp_sackOffset = 38, .exp_oooCount = 3,
+         .exp_metaOut = true, .exp_msnInc = 0, .exp_sackReq = true, .exp_cack = 0x5FF, .exp_sackOffset = 38, .exp_oooCount = 3,
          .exp_regInvalidPsnDropCount = 6},
         {.name = "IBH FSM 31 +5 below lowest", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 6, .psn = 0x605, .udp_len = 1080,
          .exp_write = true, .exp_epsn = 0x600, .exp_bitmap = BIT(5)|BIT(10)|BIT(100)|BIT(101), .exp_lastmap = BIT(5)|BIT(10)|BIT(100)|BIT(101), .exp_prevAr = true, .exp_maxRcvPsn = 0x665, .exp_lowestUnsackedPsn = 0x605, .exp_rcvdBytes = 4480, .exp_sackTriggerCnt = 1036,
@@ -426,6 +478,7 @@ namespace
          .exp_regInvalidPsnDropCount = 6},
         {.name = "IBH FSM 33 duplicate resets cnt", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 6, .psn = 0x605, .udp_len = 1080,
          .exp_write = true, .exp_epsn = 0x601, .exp_bitmap = BIT(4)|BIT(9)|BIT(99)|BIT(100), .exp_lastmap = BIT(4)|BIT(9)|BIT(99)|BIT(100), .exp_prevAr = true, .exp_maxRcvPsn = 0x665, .exp_lowestUnsackedPsn = 0x645, .exp_rcvdBytes = 6720,
+         .exp_sackOffset = 5, .exp_oooCount = 4,
          .exp_event = true, .exp_event_psn = 0x600, .exp_drop = true, .exp_ackOnly = true, .exp_regInvalidPsnDropCount = 7},
         {.name = "IBH FSM 34 TSETH is not payload", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 5, .psn = 0x504, .ts = true, .udp_len = 1080,
          .exp_write = true, .exp_epsn = 0x505, .exp_maxRcvPsn = 0x504, .exp_lowestUnsackedPsn = 0x543, .exp_rcvdBytes = 19460, .exp_sackTriggerCnt = 1032,
@@ -452,7 +505,7 @@ namespace
          .exp_write = true, .exp_epsn = 0x800, .exp_bitmap = BIT(1), .exp_lastmap = BIT(1), .exp_immmap = BIT(1), .exp_maxRcvPsn = 0x801, .exp_lowestUnsackedPsn = 0x7FF, .exp_rcvdBytes = 1120, .exp_sackTriggerCnt = 1032, .exp_rqmsn = 1,
          .exp_metaOut = true, .exp_msnInc = 0, .exp_cack = 0x7FF, .exp_oooCount = 1,
          .exp_regInvalidPsnDropCount = 7},
-        {.name = "IBH FSM 39 IMM head + 32 NAK", .op_code = MRC_RDMA_WRITE_ONLY_IMM, .partition_key = 0xFFFF, .dest_qp = 8, .psn = 0x802, .ackReq = true, .udp_len = 1080, .rqmsn = 33,
+        {.name = "IBH FSM 39 IMM head + 32 NAK", .op_code = MRC_RDMA_WRITE_ONLY_IMM, .partition_key = 0xFFFF, .dest_qp = 8, .psn = 0x802, .ar = true, .udp_len = 1080, .rqmsn = 33,
          .exp_write = true, .exp_epsn = 0x800, .exp_bitmap = BIT(1), .exp_lastmap = BIT(1), .exp_immmap = BIT(1), .exp_maxRcvPsn = 0x801, .exp_lowestUnsackedPsn = 0x7FF, .exp_rcvdBytes = 2240, .exp_sackTriggerCnt = 2064, .exp_rqmsn = 1, .exp_error = true,
          .exp_event = true, .exp_event_psn = 0x802, .exp_nak = AETH_NAK_INVALID_REQ, .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 7},
         // the same across the 16-bit RQMSN wrap: head 0xFFF0, head + 31 = 0x000F
@@ -505,8 +558,164 @@ namespace
         {.name = "IBH FSM 50 IMM, posted == used NAK", .op_code = MRC_RDMA_WRITE_ONLY_IMM, .partition_key = 0xFFFF, .dest_qp = 12, .psn = 0xC03, .udp_len = 1080, .rqmsn = 4,
          .exp_write = true, .exp_epsn = 0xC04, .exp_maxRcvPsn = 0xC03, .exp_lowestUnsackedPsn = 0xC03, .exp_rcvdBytes = 4480, .exp_sackTriggerCnt = 4128, .exp_rqmsn = 5, .exp_error = true, .exp_recvsUsed = 0x0002,
          .exp_event = true, .exp_event_psn = 0xC03, .exp_nak = AETH_NAK_REMOTE_OP_ERR, .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 8},
+        // ECN CE marked: SACK with m = SKIP (7.5.2.1), not a Transport ACK
+        {.name = "IBH FSM 51 ECN triggers SACK m=1", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 13, .psn = 0xD00, .ecn = true, .udp_len = 1080,
+         .preload = true, .epsn = 0xD00,
+         .exp_write = true, .exp_epsn = 0xD01, .exp_maxRcvPsn = 0xD00, .exp_lowestUnsackedPsn = 0xD40, .exp_rcvdBytes = 1120,
+         .exp_metaOut = true, .exp_msnInc = 1, .exp_sackReq = true, .exp_cack = 0xD00,
+         .exp_regInvalidPsnDropCount = 8},
+        // lowest_unsacked_psn only moves back to a lower PSN for packets that do not send a SACK (7.5.2):
+        // 52 opens a window 0xE50 ahead, 53 (AR) is SACKed and rotates lowest to 0xE3F, 54 (AR, below lowest) must not move it back to 0xE02
+        {.name = "IBH FSM 52 +0x50 no AR", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 14, .psn = 0xE50, .udp_len = 1080,
+         .preload = true, .epsn = 0xE00,
+         .exp_write = true, .exp_epsn = 0xE00, .exp_bitmap = BIT(0x50), .exp_lastmap = BIT(0x50), .exp_maxRcvPsn = 0xE50, .exp_lowestUnsackedPsn = 0xDFF, .exp_rcvdBytes = 1120, .exp_sackTriggerCnt = 1036,
+         .exp_metaOut = true, .exp_msnInc = 0, .exp_cack = 0xDFF,
+         .exp_regInvalidPsnDropCount = 8},
+        {.name = "IBH FSM 53 +1 AR", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 14, .psn = 0xE01, .ar = true, .udp_len = 1080,
+         .exp_write = true, .exp_epsn = 0xE00, .exp_bitmap = BIT(1)|BIT(0x50), .exp_lastmap = BIT(1)|BIT(0x50), .exp_prevAr = true, .exp_maxRcvPsn = 0xE50, .exp_lowestUnsackedPsn = 0xE3F, .exp_rcvdBytes = 2240,
+         .exp_metaOut = true, .exp_msnInc = 0, .exp_sackReq = true, .exp_cack = 0xDFF, .exp_sackOffset = 0, .exp_oooCount = 2,
+         .exp_regInvalidPsnDropCount = 8},
+        {.name = "IBH FSM 54 +2 AR below lowest", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 14, .psn = 0xE02, .ar = true, .udp_len = 1080,
+         .exp_write = true, .exp_epsn = 0xE00, .exp_bitmap = BIT(1)|BIT(2)|BIT(0x50), .exp_lastmap = BIT(1)|BIT(2)|BIT(0x50), .exp_prevAr = true, .exp_maxRcvPsn = 0xE50, .exp_lowestUnsackedPsn = 0xE50, .exp_rcvdBytes = 3360,
+         .exp_metaOut = true, .exp_msnInc = 0, .exp_sackReq = true, .exp_cack = 0xDFF, .exp_sackOffset = 0x11, .exp_oooCount = 3,
+         .exp_regInvalidPsnDropCount = 8},
     };
 } // namespace
+
+// Reliability Probes (7.4.6, 6.5.1): answered with a SACK pr = 1 built from the current state, ack_psn_offset = probe_id.
+// A probe consumes no PSN: only lowest_unsacked_psn (window rotation) and sack_trigger_cnt (reset) are written back
+static int runProbeChecks(RxIbhFsmTestBench& tb)
+{
+    int failures = 0;
+    std::string name;
+    auto fail = [&](const std::string& msg) { std::cerr << "[FAIL " << name << "] " << msg << std::endl; ++failures; };
+    auto expect = [&](const std::string& field, const ap_uint<MRC_MPR>& got, const ap_uint<MRC_MPR>& exp) {
+        if (got != exp) fail(field + " " + got.to_string(16) + " != " + exp.to_string(16));
+    };
+    auto noSideOutputs = [&]() {
+        expect("metaOut count",         tb.metaOut.size(),         0);
+        expect("event count",           tb.ibhEventFifo.size(),    0);
+        expect("ibhDropFifo count",     tb.ibhDropFifo.size(),     0);
+        expect("ibhDropMetaFifo count", tb.ibhDropMetaFifo.size(), 0);
+        if (!tb.probeIn.empty())        fail("probeIn not consumed");
+        if (!tb.stateTable_rsp.empty()) fail("stateTable_rsp not consumed");
+    };
+    auto drain = [&]() {
+        while (!tb.metaOut.empty())         tb.metaOut.read();
+        while (!tb.ibhEventFifo.empty())    tb.ibhEventFifo.read();
+        while (!tb.ibhDropFifo.empty())     tb.ibhDropFifo.read();
+        while (!tb.ibhDropMetaFifo.empty()) tb.ibhDropMetaFifo.read();
+        while (!tb.sackOut.empty())         tb.sackOut.read();
+        while (!tb.probeIn.empty())         tb.probeIn.read();
+        while (!tb.stateTable_rsp.empty())  tb.stateTable_rsp.read();
+        tb.reads = 0;
+        tb.writes.clear();
+    };
+    auto checkProbeSack = [&](uint32_t qpn, uint32_t cack, uint16_t id, uint32_t entropy, uint16_t ts,
+                              uint32_t offset, ap_uint<64> bitmap, uint32_t ooo, uint32_t rcvd) {
+        expect("sackOut count", tb.sackOut.size(), 1);
+        if (tb.sackOut.empty()) return;
+        const sackEvent e = tb.sackOut.read();
+        expect("sack.qpn",          e.qpn,          qpn);
+        expect("sack.cack",         e.cack,         cack);
+        expect("sack.ackPsnOffset", e.ackPsnOffset, id);
+        expect("sack.sackOffset",   e.sackOffset,   offset);
+        expect("sack.sackBitmap",   e.sackBitmap,   bitmap);
+        expect("sack.entropy",      e.entropy,      entropy);
+        expect("sack.m",            e.m,            SACK_M_NONE);
+        expect("sack.pr",           e.pr,           true);
+        expect("sack.rtx",          e.rtx,          false);
+        expect("sack.txTimestamp",  e.txTimestamp,  ts);
+        expect("sack.oooCount",     e.oooCount,     ooo);
+        expect("sack.rcvdBytes",    e.rcvdBytes,    rcvd);
+    };
+    auto checkWrite = [&](const rxStateRsp& before, uint32_t qpn, uint32_t lowest) {
+        expect("state table writes", tb.writes.size(), 1);
+        if (tb.writes.empty()) return;
+        const rxStateReq& w = tb.writes[0];
+        expect("write.qpn",               w.qpn,               qpn);
+        expect("write.epsn",              w.epsn,              before.epsn);
+        expect("write.bitmap",            w.bitmap,            before.bitmap);
+        expect("write.lastmap",           w.lastmap,           before.lastmap);
+        expect("write.immmap",            w.immmap,            before.immmap);
+        expect("write.prevAr",            w.prevAr,            before.prevAr);
+        expect("write.maxRcvPsn",         w.maxRcvPsn,         before.maxRcvPsn);
+        expect("write.lowestUnsackedPsn", w.lowestUnsackedPsn, lowest);
+        expect("write.rcvdBytes",         w.rcvdBytes,         before.rcvdBytes); // a probe is not a received request
+        expect("write.sackTriggerCnt",    w.sackTriggerCnt,    0);
+        expect("write.rqmsn",             w.rqmsn,             before.rqmsn);
+        expect("write.recvsUsed",         w.recvsUsed,         before.recvsUsed);
+        expect("write.error",             w.error,             false);
+    };
+    const uint32_t regBefore = tb.regInvalidPsnDropCount;
+
+    // QP 20: cack 0x1FFF, 0x2002 and 0x2046 received out of order, AR pending, counters non-zero
+    rxStateRsp qp20(0x2000, 0, 0x2000, 0x7);
+    qp20.bitmap = BIT(2) | BIT(70); qp20.lastmap = BIT(2) | BIT(70); qp20.immmap = 0; qp20.prevAr = true;
+    qp20.maxRcvPsn = 0x2046; qp20.lowestUnsackedPsn = 0x1FFF; qp20.rcvdBytes = 1000; qp20.sackTriggerCnt = 5000;
+    qp20.rqmsn = 7; qp20.recvsPosted = 3; qp20.recvsUsed = 1; qp20.valid = true;
+    tb.stateTable[20] = qp20;
+
+    name = "IBH FSM P1 probe";
+    std::cout << "\n" << name << "\n" << std::endl;
+    tb.probeIn.write(probeEvent(20, 0xBEEF, 0x1234C0DE, 0x5555));
+    for (int c = 0; c < 4; ++c) tb.tickOneCycle();
+    expect("state table reads", tb.reads, 1);
+    // max_rcv_psn - lowest = 71 > 64: no rotation, sack_base = cack. bit 0 = 0x1FFF, bit 3 = 0x2002, 0x2046 is bit 71 (outside)
+    checkProbeSack(20, 0x1FFF, 0xBEEF, 0x1234C0DE, 0x5555, 0, 0x9, 2, (1000 + 255) >> 8);
+    checkWrite(qp20, 20, 0x1FFF + 64);
+    noSideOutputs();
+    drain();
+
+    name = "IBH FSM P2 probe again, window rotated";
+    std::cout << "\n" << name << "\n" << std::endl;
+    rxStateRsp before = tb.stateTable[20];
+    tb.probeIn.write(probeEvent(20, 0x0001, 0xABCD0001, 0));
+    for (int c = 0; c < 4; ++c) tb.tickOneCycle();
+    expect("state table reads", tb.reads, 1);
+    // max_rcv_psn - lowest (0x203F) = 7 <= 64: sack_base = max_rcv_psn - 64 = 0x2006, offset 7 from cack
+    checkProbeSack(20, 0x1FFF, 0x0001, 0xABCD0001, 0, 7, expectedSackBitmap(before.bitmap, 7), 2, (1000 + 255) >> 8);
+    checkWrite(before, 20, 0x2006 + 64);
+    noSideOutputs();
+    drain();
+
+    name = "IBH FSM P3 probe on invalid QP";
+    std::cout << "\n" << name << "\n" << std::endl;
+    rxStateRsp qp21(0x100, 0); qp21.valid = false;
+    tb.stateTable[21] = qp21;
+    tb.probeIn.write(probeEvent(21, 0x0002, 0, 0));
+    for (int c = 0; c < 4; ++c) tb.tickOneCycle();
+    expect("state table reads", tb.reads, 1);
+    expect("state table writes", tb.writes.size(), 0);
+    expect("sackOut count", tb.sackOut.size(), 0);
+    noSideOutputs();
+    drain();
+
+    // a request and a probe both waiting: the request is served first, the probe SACK carries its cack
+    name = "IBH FSM P4 request before probe";
+    std::cout << "\n" << name << "\n" << std::endl;
+    tb.metaIn.write(ibhMeta(MRC_RDMA_WRITE_ONLY, 0xFFFF, 20, 0x2000, true, false, false, false));
+    tb.udpInfoIn.write(rxUdpInfo(1080, 0x11, false));
+    tb.exhMetaFifo.write(exhMeta(1, 0, 0));
+    tb.probeIn.write(probeEvent(20, 0x0003, 0x22, 0x33));
+    for (int c = 0; c < 6; ++c) tb.tickOneCycle();
+    expect("state table reads", tb.reads, 2);
+    expect("state table writes", tb.writes.size(), 2);
+    expect("metaOut count", tb.metaOut.size(), 1);
+    expect("sackOut count", tb.sackOut.size(), 1);
+    if (!tb.sackOut.empty()) {
+        const sackEvent e = tb.sackOut.read();
+        expect("sack.pr",   e.pr,   true);
+        expect("sack.cack", e.cack, 0x2000);
+        expect("sack.ackPsnOffset", e.ackPsnOffset, 0x0003);
+    }
+    expect("ibhDropFifo count", tb.ibhDropFifo.size(), 1);
+    if (!tb.probeIn.empty()) fail("probeIn not consumed");
+    drain();
+
+    expect("regInvalidPsnDropCount", tb.regInvalidPsnDropCount, regBefore);
+    return failures;
+}
 
 int runRxIbhFsmTest()
 {
@@ -524,14 +733,15 @@ int runRxIbhFsmTest()
         }
         tb.stateTable[tc.dest_qp & 0xFFFF].recvsPosted += tc.post; // like qp_interface does on a post
         tb.metaIn.write(buildIbhMeta(tc));
-        tb.udpLenIn.write(tc.udp_len);
-        tb.exhMetaFifo.write(exhMeta(1, tc.rqmsn));
+        tb.udpInfoIn.write(rxUdpInfo(tc.udp_len, rowEntropy(tcIndex), tc.ecn));
+        tb.exhMetaFifo.write(exhMeta(1, tc.rqmsn, rowTimestamp(tcIndex)));
         const uint16_t head = tb.stateTable[tc.dest_qp & 0xFFFF].rqmsn.to_uint();
 
         // 5 is the number of cycles needed for every input to be processed (would be 4 without cache! Reason about it)
         for (int c = 0; c < 4; ++c) tb.tickOneCycle(); // LOAD, PROCESS, spare
-        failures += !checkIbhFsm(tb, tc, head);
+        failures += !checkIbhFsm(tb, tc, head, rowEntropy(tcIndex), rowTimestamp(tcIndex));
     }
 
+    failures += runProbeChecks(tb);
     return failures;
 }

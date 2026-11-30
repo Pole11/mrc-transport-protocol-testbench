@@ -278,6 +278,10 @@ namespace
         return packet;
     }
 
+    // every SACK (0xDC) sent during the current group, with its tx_meta: checked by checkGroupSacks at the end of the group
+    struct WireSack { std::vector<uint8_t> p; ipUdpMeta meta; };
+    std::vector<WireSack> groupSacks;
+
     bool checkWriteProcessed(MrcTransportProtocolTestBench& tb, const WriteTestCase& tc)
     {
         bool returnValue = true;
@@ -323,8 +327,10 @@ namespace
         }
 
         // keep tx_meta aligned with tx_data: one meta per packet consumed
-        size_t txMetaCount = 0;
-        while (!tb.tx_meta.empty() && txMetaCount < txPkts.size()) { tb.tx_meta.read(); ++txMetaCount; }
+        for (size_t i = 0; i < txPkts.size() && !tb.tx_meta.empty(); ++i) {
+            const ipUdpMeta m = tb.tx_meta.read();
+            if (!txPkts[i].empty() && txPkts[i][0] == MRC_SACK) groupSacks.push_back({txPkts[i], m});
+        }
 
         if (tc.exp_accepted) {
             // memory command
@@ -460,7 +466,7 @@ namespace
 
     bool checkProbeProcessed(MrcTransportProtocolTestBench& tb, const ProbeTestCase& tc) 
     {
-        // CURRENT BEHAVIOUR: parsed and logged only (the SACK response with pr = 1 is a TODO), so it owns no output
+        // answered with a SACK pr = 1 (7.4.6), checked with the other SACKs of the group by checkGroupSacks
         return true;
     }
 
@@ -474,6 +480,97 @@ namespace
     {
         // CURRENT BEHAVIOUR: parsed and logged only (latency measurement is a TODO), so it owns no output
         return true;
+    }
+
+    // SACKs on the wire (7.5.2): [BTH][SETH][CC_STATE], 48 bytes, UDP length 12 + 36 + 4 (ICRC).
+    // A SACK with pr = 1 answers a probe of the group (ack_psn_offset = probe_id), every other SACK is triggered by a write
+    // of the group: ack_psn = cack_psn + ack_psn_offset is its PSN, BTH.rtx and the TSETH timestamp are copied from it
+    int checkGroupSacks(const std::vector<size_t>& group, const TestCase* testCases)
+    {
+        int failures = 0;
+        std::vector<size_t> probesAnswered(group.size(), 0); // SACKs matched to each row
+        for (size_t n = 0; n < groupSacks.size(); ++n) {
+            const std::vector<uint8_t>& p = groupSacks[n].p;
+            const std::string tag = "[FAIL SACK " + std::to_string(n) + " of group] ";
+            auto fail = [&](const std::string& msg) { std::cerr << tag << msg << std::endl; ++failures; };
+            auto hex  = [](uint64_t v) { std::ostringstream o; o << "0x" << std::hex << v; return o.str(); };
+
+            if (p.size() != 12 + SACK_SIZE / 8) { fail("length " + std::to_string(p.size()) + " != 48"); continue; }
+            if (groupSacks[n].meta.length != 12 + SACK_SIZE / 8 + 4) fail("tx_meta length " + std::to_string(groupSacks[n].meta.length.to_uint()) + " != 52");
+
+            ap_uint<SACK_SIZE> raw = 0;
+            for (int b = 0; b < SACK_SIZE / 8; ++b) raw(8 * b + 7, 8 * b) = p[12 + b];
+            SackExHeader<DATA_WIDTH> h;
+            h.setRawHeader(raw);
+
+            const uint32_t bthDqp = (p[5] << 16) | (p[6] << 8) | p[7];
+            const uint32_t bthPsn = (p[9] << 16) | (p[10] << 8) | p[11];
+            const bool     bthA   = p[8] >> 7 & 1;
+            const bool     bthRtx = p[8] >> 5 & 1;
+            const uint32_t local  = h.getSpdcid().to_uint();
+            const uint32_t remote = (REMOTE_QPN + local - RSP_QP_0) & 0xFFFF;
+
+            if (bthDqp != remote)                      fail("BTH dqp " + hex(bthDqp) + " != remote QPN " + hex(remote));
+            if (h.getDpdcid() != remote)               fail("dpdcid " + hex(h.getDpdcid().to_uint()) + " != remote QPN " + hex(remote));
+            if (bthPsn != h.getCackPsn())              fail("BTH psn " + hex(bthPsn) + " != cack_psn " + hex(h.getCackPsn().to_uint()));
+            if (bthA)                                  fail("BTH a = 1 on a SACK");
+            if (h.getMpr() != MRC_MPR_FIELD)           fail("mpr " + hex(h.getMpr().to_uint()));
+            if (h.getCcType() != MRC_CC_TYPE_DEFAULT)  fail("cc_type " + hex(h.getCcType().to_uint()));
+            if (h.getCcFlags() != 0)                   fail("cc_fl " + hex(h.getCcFlags().to_uint()));
+            if (h.getMark() != SACK_M_NONE)            fail("m " + hex(h.getMark().to_uint()) + ", no ECN in this bench");
+            if (h.getEntropy() != REMOTE_UDP_PORT)     fail("entropy " + hex(h.getEntropy().to_uint()) + " != UDP source port");
+            if (h.getSackOffset() == 0 && !h.getSackBitmap()[0]) fail("sack_offset 0 but bit 0 (cack_psn) not set");
+            if (h.getSackOffset() < 0)                 fail("negative sack_offset " + std::to_string(h.getSackOffset().to_int()));
+            if (h.getRestoreCwnd() || h.getRcvCwndPenalty() != 0) fail("restore_cwnd / rcv_cwnd_penalty set");
+            if (h.getOooCount() > MRC_MPR)             fail("ooo_count " + std::to_string(h.getOooCount().to_uint()));
+
+            // the triggering row: same QP and PSN (or probe_id), not used by another SACK (one SACK per packet at most),
+            // preferring one whose rtx / timestamp agree (a retransmission has the PSN of the original)
+            long candidate = -1, consistent = -1;
+            for (size_t k = 0; k < group.size(); ++k) {
+                const TestCase& c = testCases[group[k]];
+                if (probesAnswered[k]) continue;
+                bool sameRow = false, agrees = false;
+                if (h.isProbeResponse() && c.kind == TestCaseKind::PROBE)
+                {
+                    sameRow = (c.probe.dqp & 0xFFFF) == local && c.probe.probe_id == h.getProbeId();
+                    agrees  = h.getCcTxTimestamp() == (c.probe.ftype == MRC_FTYPE_TS ? c.probe.tx_timestamp : 0) && !bthRtx;
+                }
+                else if (!h.isProbeResponse() && c.kind == TestCaseKind::WRITE)
+                {
+                    sameRow = (c.write.dqp & 0xFFFF) == local && c.write.psn == h.getAckPsn();
+                    agrees  = h.getCcTxTimestamp() == (c.write.ts ? c.write.tx_timestamp : 0) && bthRtx == (c.write.rtx != 0);
+                }
+                if (sameRow && candidate < 0)  candidate  = k;
+                if (sameRow && agrees && consistent < 0) consistent = k;
+            }
+            if (consistent >= 0) {
+                ++probesAnswered[consistent];
+            } else if (candidate >= 0) {
+                ++probesAnswered[candidate];
+                const TestCase& c = testCases[group[candidate]];
+                const bool probe = c.kind == TestCaseKind::PROBE;
+                const uint16_t ts = probe ? (c.probe.ftype == MRC_FTYPE_TS ? c.probe.tx_timestamp : 0) : (c.write.ts ? c.write.tx_timestamp : 0);
+                fail(std::string(probe ? c.probe.name : c.write.name) + ": tx_timestamp " + hex(h.getCcTxTimestamp().to_uint()) + " (exp " + hex(ts)
+                     + "), BTH rtx " + std::to_string(bthRtx) + " (exp " + std::to_string(probe ? 0 : c.write.rtx) + ")");
+            } else {
+                fail(std::string(h.isProbeResponse() ? "probe response" : "SACK") + " qp " + hex(local) + " ack_psn " + hex(h.getAckPsn().to_uint())
+                     + " (offset " + std::to_string(h.getAckPsnOffset().to_int()) + ") matches no unused row of the group");
+            }
+        }
+        for (size_t k = 0; k < group.size(); ++k) {
+            const TestCase& c = testCases[group[k]];
+            if (c.kind == TestCaseKind::PROBE && probesAnswered[k] != 1) {
+                std::cerr << "[FAIL " << c.probe.name << "] expected 1 SACK with pr = 1 and probe_id 0x" << std::hex << c.probe.probe_id << std::dec
+                          << ", got " << probesAnswered[k] << std::endl;
+                ++failures;
+            }
+        }
+        size_t probes = 0;
+        for (const WireSack& w : groupSacks) probes += w.p.size() > 12 && (w.p[12 + 1] >> 1 & 1); // SETH byte 1 bit 1 = pr
+        std::cout << "checked " << groupSacks.size() << " SACK(s) on the wire, " << probes << " probe response(s)" << std::endl;
+        groupSacks.clear();
+        return failures;
     }
 
 } // namespace
@@ -613,6 +710,7 @@ int runMrcTransportProtocolTest()
             while (!tb.rx_ack_meta.empty())    tb.rx_ack_meta.read();
             while (!tb.rx_imm_meta.empty())    tb.rx_imm_meta.read();
             bool packetStart = true;
+            std::vector<uint8_t> pkt;
             while (!tb.tx_data.empty()) {   // unclaimed NAKs/SACKs are fine, anything else (e.g. a retransmission) is not
                 const net_axis<DATA_WIDTH> word = tb.tx_data.read();
                 const unsigned opcode = word.data(7, 0).to_uint();
@@ -621,9 +719,17 @@ int runMrcTransportProtocolTest()
                     std::cerr << "[FAIL] leftover tx packet at end of group, opcode 0x" << std::hex << opcode << std::dec << std::endl;
                     ++failures;
                 }
+                for (size_t bit = 0; bit < DATA_WIDTH / 8; ++bit)
+                    if (word.keep[bit]) pkt.push_back(static_cast<uint8_t>(word.data(bit * 8 + 7, bit * 8).to_uint()));
+                if (word.last) {
+                    const ipUdpMeta m = tb.tx_meta.empty() ? ipUdpMeta() : tb.tx_meta.read();
+                    if (!pkt.empty() && pkt[0] == MRC_SACK) groupSacks.push_back({pkt, m});
+                    pkt.clear();
+                }
                 packetStart = word.last;
             }
             while (!tb.tx_meta.empty())        tb.tx_meta.read();
+            failures += checkGroupSacks(group, testCases);
             
             group.clear();
         }
