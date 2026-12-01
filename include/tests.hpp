@@ -20,3 +20,4 @@ int runRxReqFsmTest();              // src/unit/rx/dut_rx_req_fsm.cpp
 
 int runStateTableTest();            // src/unit/tables/dut_state_table.cpp
 int runImmTableTest();              // src/unit/tables/dut_imm_table.cpp
+int runMrTableTest();               // src/unit/tables/dut_mr_table.cpp

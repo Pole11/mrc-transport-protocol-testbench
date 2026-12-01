@@ -18,6 +18,7 @@ int main()
     const int runRxExhPayloadTestResult = runRxExhPayloadTest();
     const int runDropOooIbhTestResult = runDropOooIbhTest();
     const int runImmTableTestResult = runImmTableTest();
+    const int runMrTableTestResult = runMrTableTest();
     const int runRxReqFsmTestResult = runRxReqFsmTest();
     const int runRocev2TestResult = runRocev2Test();
 
@@ -93,6 +94,11 @@ int main()
     else
         std::cerr << "[FAIL] imm_table test" << std::endl;
 
+    if (runMrTableTestResult == 0)
+        std::cout << "[PASS] mr_table test" << std::endl;
+    else
+        std::cerr << "[FAIL] mr_table test" << std::endl;
+
     if (runRxReqFsmTestResult == 0)
         std::cout << "[PASS] rx_req_fsm test\n";
     else
@@ -117,6 +123,7 @@ int main()
         runRxExhPayloadTestResult ||
         runDropOooIbhTestResult ||
         runImmTableTestResult ||
+        runMrTableTestResult ||
         runRxReqFsmTestResult ||
         runRocev2TestResult;
 }

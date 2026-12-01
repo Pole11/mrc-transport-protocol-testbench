@@ -15,6 +15,11 @@ namespace
     #define FIRST_RX_PSN_0 0x0A0B00 // first rx psn for the first QP tested
     #define FIRST_RX_PSN_3 0x200000
 
+    // local memory region registered on RSP_QP_3 by the rows with mr (qp_interface QPI_MR_SET_KEY / QPI_MR_SET_REGION)
+    #define MR_KEY  0x5A5A
+    #define MR_BASE 0x200000
+    #define MR_LEN  0x2000
+
     // PMTU comes from rocev2_config.hpp, the same value the DUT is compiled with
 
     // cycles to drain a group: the back-to-back burst 12a..13b carries 2 PMTU (4096 B) packets and needs more than 1000
@@ -97,6 +102,8 @@ namespace
 
         // IP ECN = CE (0b11) on this packet, as a congested switch marks it (7.5.5.1): the packet triggers a SACK, with m = SKIP (7.5.2.1)
         bool ce;
+        // with reconnect: register the memory region [MR_BASE, MR_BASE + MR_LEN), key MR_KEY, after the setup
+        bool mr;
         // SACKs (pr = 0) this packet must trigger on the wire, -1 = not checked (checkGroupSacks still checks the shape of every SACK)
         int8_t exp_sacks = -1;
 
@@ -1066,6 +1073,24 @@ namespace
         WRITE_TC({.name = "LEN LAST = remainder 35g", .opcode = MRC_RDMA_WRITE_LAST, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x532,
                   .rqmsn = 0, .msn = 0, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0x118000+2*PMTU, .r_key = RKEY, .dmalen = 2*PMTU+100, .immDt = 0, .payload = buildWritePayload(100,0xF7),
                   .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x532, .exp_ack_msn = 1, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = DRAIN}),
+        // R_Key violation (Table 6-14, 6.2.2.2): with a memory region registered, RETH.r_key must be its key and [va, va + payload) inside it,
+        // otherwise NAK Remote Access Error (0x62) with the PSN of the packet, nothing written, QP to ERROR. A setup clears the region
+        WRITE_TC({.name = "MR inside 36a", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x600,
+                  .rqmsn = 0, .msn = 0, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = MR_BASE, .r_key = MR_KEY, .dmalen = 64, .immDt = 0, .payload = buildWritePayload(64,0x11),
+                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x600, .exp_ack_msn = 1, .exp_syndrome = 0x00, .exp_imm = {}, .reconnect = true, .mr = true, .after_cycles = DRAIN}),
+        WRITE_TC({.name = "MR ends at the end 36b", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x601,
+                  .rqmsn = 0, .msn = 1, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = MR_BASE+MR_LEN-64, .r_key = MR_KEY, .dmalen = 64, .immDt = 0, .payload = buildWritePayload(64,0x12),
+                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x601, .exp_ack_msn = 2, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = DRAIN}),
+        WRITE_TC({.name = "MR crosses the end 36c", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x602,
+                  .rqmsn = 0, .msn = 2, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = MR_BASE+MR_LEN-32, .r_key = MR_KEY, .dmalen = 64, .immDt = 0, .payload = buildWritePayload(64,0x13),
+                  .exp_accepted = false, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x602, .exp_ack_msn = 2, .exp_syndrome = 0x62, .exp_imm = {}, .exp_sacks = 0, .after_cycles = DRAIN}),
+        WRITE_TC({.name = "MR wrong key 36d", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x610,
+                  .rqmsn = 0, .msn = 0, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = MR_BASE, .r_key = RKEY, .dmalen = 64, .immDt = 0, .payload = buildWritePayload(64,0x14),
+                  .exp_accepted = false, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x610, .exp_ack_msn = 0, .exp_syndrome = 0x62, .exp_imm = {}, .reconnect = true, .mr = true, .exp_sacks = 0, .after_cycles = DRAIN}),
+        // set up again without a region: no check, the same wrong key outside the old region is accepted
+        WRITE_TC({.name = "MR cleared by setup 36e", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x620,
+                  .rqmsn = 0, .msn = 0, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0x300000, .r_key = RKEY, .dmalen = 64, .immDt = 0, .payload = buildWritePayload(64,0x15),
+                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x620, .exp_ack_msn = 1, .exp_syndrome = 0x00, .exp_imm = {}, .reconnect = true, .after_cycles = DRAIN}),
         // RESPONDER SIDE
     };
 }

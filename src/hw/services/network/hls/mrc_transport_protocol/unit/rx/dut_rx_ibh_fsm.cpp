@@ -51,6 +51,8 @@ namespace
         uint16_t rqmsn; // input: exhMetaFifo, METH RQMSN (only checked on WriteIMMs)
         uint8_t pad;        // input: ibhMeta.padCnt (BTH PadCnt), pad bytes between payload and ICRC
         int64_t dma_len = -1; // input: exhMetaFifo, RETH DMA length. -1 = a legal one: the payload for ONLY, PMTU + payload for LAST, 1 MB for FIRST / MIDDLE
+        bool key_bad = false; // input: exhMetaFifo.keyOk = !key_bad, RETH.r_key against the QP's memory region
+        int64_t room = -1;    // input: exhMetaFifo.room, bytes of the region from RETH.va. -1 = no region (all ones)
 
         // input: state of dest_qp in the state table, written before the packet (like a QP setup) if preload
         bool preload;
@@ -830,6 +832,33 @@ namespace
         {.name = "IBH FSM 106 RC opcode", .op_code = (mrcOpCode) 0x0A, .partition_key = 0xFFFF, .dest_qp = 58, .psn = 0x3A00, .udp_len = 1080,
          .preload = true, .epsn = 0x3A00,
          .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 12},
+        // R_Key violation (Table 6-14): wrong key, or a payload (1036 bytes) larger than the region left from va. NAK Remote Access Error
+        // with the packet PSN, packet dropped, QP to ERROR, like a length error
+        {.name = "IBH FSM 107 R_Key wrong key", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 59, .psn = 0x3B00, .udp_len = 1080, .key_bad = true, .room = 0x1000,
+         .preload = true, .epsn = 0x3B00,
+         .exp_write = true, .exp_epsn = 0x3B00, .exp_maxRcvPsn = 0x3AFF, .exp_lowestUnsackedPsn = 0x3AFF, .exp_rcvdBytes = 1120, .exp_sackTriggerCnt = 1036, .exp_rqmsn = 1, .exp_error = true,
+         .exp_event = true, .exp_event_psn = 0x3B00, .exp_nak = AETH_NAK_REMOTE_ACCESS, .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 12},
+        {.name = "IBH FSM 108 R_Key region too short", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 60, .psn = 0x3C00, .udp_len = 1080, .room = 1035,
+         .preload = true, .epsn = 0x3C00,
+         .exp_write = true, .exp_epsn = 0x3C00, .exp_maxRcvPsn = 0x3BFF, .exp_lowestUnsackedPsn = 0x3BFF, .exp_rcvdBytes = 1120, .exp_sackTriggerCnt = 1036, .exp_rqmsn = 1, .exp_error = true,
+         .exp_event = true, .exp_event_psn = 0x3C00, .exp_nak = AETH_NAK_REMOTE_ACCESS, .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 12},
+        // the payload ends exactly at the end of the region: accepted
+        {.name = "IBH FSM 109 R_Key region exact", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 61, .psn = 0x3D00, .udp_len = 1080, .room = 1036,
+         .preload = true, .epsn = 0x3D00,
+         .exp_write = true, .exp_epsn = 0x3D01, .exp_maxRcvPsn = 0x3D00, .exp_lowestUnsackedPsn = 0x3D00, .exp_rcvdBytes = 1120, .exp_sackTriggerCnt = 1036,
+         .exp_metaOut = true, .exp_msnInc = 1, .exp_cack = 0x3D00,
+         .exp_regInvalidPsnDropCount = 12},
+        // length error and wrong key: Invalid Request wins
+        {.name = "IBH FSM 110 R_Key + length error", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 62, .psn = 0x3E00, .udp_len = 1080, .dma_len = 1037, .key_bad = true, .room = 0,
+         .preload = true, .epsn = 0x3E00,
+         .exp_write = true, .exp_epsn = 0x3E00, .exp_maxRcvPsn = 0x3DFF, .exp_lowestUnsackedPsn = 0x3DFF, .exp_rcvdBytes = 1120, .exp_sackTriggerCnt = 1036, .exp_rqmsn = 1, .exp_error = true,
+         .exp_event = true, .exp_event_psn = 0x3E00, .exp_nak = AETH_NAK_INVALID_REQ, .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 12},
+        // a zero-length Write touches no memory: key and region are not checked
+        {.name = "IBH FSM 111 R_Key zero length", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 63, .psn = 0x3F00, .udp_len = 44, .key_bad = true, .room = 0,
+         .preload = true, .epsn = 0x3F00,
+         .exp_write = true, .exp_epsn = 0x3F01, .exp_maxRcvPsn = 0x3F00, .exp_lowestUnsackedPsn = 0x3F00, .exp_rcvdBytes = 84, .exp_sackTriggerCnt = 1024,
+         .exp_metaOut = true, .exp_msnInc = 1, .exp_cack = 0x3F00,
+         .exp_regInvalidPsnDropCount = 12},
     };
 } // namespace
 
@@ -985,7 +1014,10 @@ int runRxIbhFsmTest()
         tb.stateTable[tc.dest_qp & 0xFFFF].recvsPosted += tc.post; // like qp_interface does on a post
         tb.metaIn.write(buildIbhMeta(tc));
         tb.udpInfoIn.write(rxUdpInfo(tc.udp_len, rowEntropy(tcIndex), tc.ecn));
-        tb.exhMetaFifo.write(exhMeta(1, tc.rqmsn, rowTimestamp(tcIndex), rowDmaLen(tc)));
+        exhMeta em(1, tc.rqmsn, rowTimestamp(tcIndex), rowDmaLen(tc));
+        em.keyOk = !tc.key_bad;
+        if (tc.room >= 0) em.room = (uint32_t) tc.room;
+        tb.exhMetaFifo.write(em);
         const uint16_t head = tb.stateTable[tc.dest_qp & 0xFFFF].rqmsn.to_uint();
 
         // 5 is the number of cycles needed for every input to be processed (would be 4 without cache! Reason about it)

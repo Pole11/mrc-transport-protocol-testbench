@@ -18,7 +18,9 @@
 // 2. metaIn        op_code, mrcExt(hasMth, rqmsn, msn, hasTseth, txTimestamp, tsr, hasImmDt, immDt)
 // it outputs       
 // 1. exhMetaFifo   numPkg (do we really need it?), rqmsn (METH RQMSN, 0 without METH) for the max_wimm_inflight check in rx_ibh_fsm,
-//                  txTimestamp (TSETH), dmaLen (RETH DMA length, 0 without RETH) for the length checks in rx_ibh_fsm
+//                  txTimestamp (TSETH), dmaLen (RETH DMA length, 0 without RETH) for the length checks in rx_ibh_fsm,
+//                  keyOk / room (RETH against the QP's memory region) for the R_Key check in rx_ibh_fsm
+// 4. mrReqOut      one memory region lookup (qpn) per packet with a RETH, answered on mrRspIn by the bench like mr_table
 // 2. metaOut       op_code, RETH fields, hasImmDt*, immDt*
 // 3. output        the packet
 
@@ -62,6 +64,15 @@ namespace
         bool exp_tsr;
         bool exp_hasImmDt;
         uint32_t exp_immDt;
+
+        // input: the QP's memory region, returned for the lookup (default: none registered)
+        bool mr_valid = false;
+        uint32_t mr_key = 0;
+        uint64_t mr_base = 0;
+        uint32_t mr_len = 0;
+        // expected: exhMeta R_Key fields (default: what no region gives)
+        bool exp_keyOk = true;
+        uint32_t exp_room = 0xFFFFFFFF;
     };
 
     struct RxProcessExhTestBench 
@@ -72,6 +83,12 @@ namespace
         hls::stream<exhMeta>               exhMetaFifo;
         hls::stream<ExHeader<DATA_WIDTH> > metaOut;
         hls::stream<net_axis<DATA_WIDTH> > output;
+        hls::stream<ap_uint<16> >          mrReqOut;
+        hls::stream<mrEntry>               mrRspIn;
+
+        mrEntry mr;           // what the lookup returns
+        size_t  mrLookups = 0;
+        uint16_t mrQpn = 0;
 
         void tickOneCycle()
         {
@@ -80,8 +97,16 @@ namespace
                 metaIn,
                 exhMetaFifo,
                 metaOut,
-                output
+                output,
+                mrReqOut,
+                mrRspIn
             );
+            // mr_table: one cycle later
+            if (!mrReqOut.empty()) {
+                mrQpn = mrReqOut.read();
+                mrRspIn.write(mr);
+                mrLookups++;
+            }
         }
     };
 
@@ -117,6 +142,7 @@ namespace
         meta.mrc.tsr            = testCase.tsr;
         meta.mrc.hasImmDt       = testCase.hasImmDt;
         meta.mrc.immDt          = testCase.mrcExt_immDt;
+        meta.qpn                = 0x0042;
         return meta;
     }
 
@@ -139,6 +165,8 @@ namespace
             expect("exhMeta.rqmsn",  e.rqmsn,  tc.exp_rqmsn); // same RQMSN as metaOut
             expect("exhMeta.txTimestamp", e.txTimestamp, tc.exp_txTimestamp); // reflected in the SACK
             expect("exhMeta.dmaLen", e.dmaLen, tc.exp_hasReth ? tc.exp_dmalen : 0); // RETH DMA length, for the length checks in rx_ibh_fsm
+            expect("exhMeta.keyOk",  e.keyOk,  tc.exp_keyOk);
+            expect("exhMeta.room",   e.room,   tc.exp_room);
         }
 
         // metaOut: one per packet, RETH fields + MRC extension headers (+ ImmDt parsed here)
@@ -170,6 +198,10 @@ namespace
             if (word.last != sentWords[i].last) fail("output word " + std::to_string(i) + ": last " + std::to_string(word.last.to_uint()));
         }
 
+        // one lookup of the packet's QP for a RETH packet, none otherwise
+        expect("memory region lookups", tb.mrLookups, tc.hasMeth ? 1 : 0);
+        if (tc.hasMeth) expect("memory region lookup qpn", tb.mrQpn, 0x0042);
+        if (!tb.mrRspIn.empty()) fail("memory region response not consumed");
         // both inputs consumed
         if (!tb.input.empty())  fail("input words not consumed");
         if (!tb.metaIn.empty()) fail("metaIn not consumed");
@@ -180,6 +212,8 @@ namespace
         while (!tb.output.empty())      tb.output.read();
         while (!tb.input.empty())       tb.input.read();
         while (!tb.metaIn.empty())      tb.metaIn.read();
+        while (!tb.mrRspIn.empty())     tb.mrRspIn.read();
+        tb.mrLookups = 0;
 
         return returnValue;
     }
@@ -267,6 +301,28 @@ namespace
         {.name = "EXH 21 WRITE without METH", .op_code = MRC_RDMA_WRITE_ONLY, .hasMeth = false, .rqmsn = 0x0050, .msn = 0x0051, .hasTseth = false, .txTimestamp = 0, .tsr = false, .hasImmDt = false, .mrcExt_immDt = 0,
          .va = 0x0000000000072000ULL, .r_key = 0x3333, .dmalen = 48, .packet_immDt = 0, .payload = buildWritePayload(48, 0xB2),
          .exp_hasReth = false, .exp_va = 0, .exp_r_key = 0, .exp_dmalen = 0, .exp_hasMeth = false, .exp_rqmsn = 0, .exp_msn = 0, .exp_hasTseth = false, .exp_txTimestamp = 0, .exp_tsr = false, .exp_hasImmDt = false, .exp_immDt = 0},
+        // memory region [0x100000, 0x101000), key 0xAAAA: keyOk = RETH.r_key == key, room = bytes from va to the end of the region
+        {.name = "EXH 22 MR inside", .op_code = MRC_RDMA_WRITE_ONLY, .hasMeth = true, .rqmsn = 0, .msn = 0, .hasTseth = false, .txTimestamp = 0, .tsr = false, .hasImmDt = false, .mrcExt_immDt = 0,
+         .va = 0x0000000000100F00ULL, .r_key = 0xAAAA, .dmalen = 64, .packet_immDt = 0, .payload = buildWritePayload(64, 0xC0),
+         .exp_hasReth = true, .exp_va = 0x0000000000100F00ULL, .exp_r_key = 0xAAAA, .exp_dmalen = 64, .exp_hasMeth = true, .exp_rqmsn = 0, .exp_msn = 0, .exp_hasTseth = false, .exp_txTimestamp = 0, .exp_tsr = false, .exp_hasImmDt = false, .exp_immDt = 0,
+         .mr_valid = true, .mr_key = 0xAAAA, .mr_base = 0x100000, .mr_len = 0x1000, .exp_keyOk = true, .exp_room = 0x100},
+        {.name = "EXH 23 MR wrong key", .op_code = MRC_RDMA_WRITE_ONLY, .hasMeth = true, .rqmsn = 0, .msn = 0, .hasTseth = false, .txTimestamp = 0, .tsr = false, .hasImmDt = false, .mrcExt_immDt = 0,
+         .va = 0x0000000000100000ULL, .r_key = 0xBBBB, .dmalen = 64, .packet_immDt = 0, .payload = buildWritePayload(64, 0xC1),
+         .exp_hasReth = true, .exp_va = 0x0000000000100000ULL, .exp_r_key = 0xBBBB, .exp_dmalen = 64, .exp_hasMeth = true, .exp_rqmsn = 0, .exp_msn = 0, .exp_hasTseth = false, .exp_txTimestamp = 0, .exp_tsr = false, .exp_hasImmDt = false, .exp_immDt = 0,
+         .mr_valid = true, .mr_key = 0xAAAA, .mr_base = 0x100000, .mr_len = 0x1000, .exp_keyOk = false, .exp_room = 0x1000},
+        {.name = "EXH 24 MR va below base", .op_code = MRC_RDMA_WRITE_ONLY, .hasMeth = true, .rqmsn = 0, .msn = 0, .hasTseth = false, .txTimestamp = 0, .tsr = false, .hasImmDt = false, .mrcExt_immDt = 0,
+         .va = 0x00000000000FFFC0ULL, .r_key = 0xAAAA, .dmalen = 64, .packet_immDt = 0, .payload = buildWritePayload(64, 0xC2),
+         .exp_hasReth = true, .exp_va = 0x00000000000FFFC0ULL, .exp_r_key = 0xAAAA, .exp_dmalen = 64, .exp_hasMeth = true, .exp_rqmsn = 0, .exp_msn = 0, .exp_hasTseth = false, .exp_txTimestamp = 0, .exp_tsr = false, .exp_hasImmDt = false, .exp_immDt = 0,
+         .mr_valid = true, .mr_key = 0xAAAA, .mr_base = 0x100000, .mr_len = 0x1000, .exp_keyOk = true, .exp_room = 0},
+        {.name = "EXH 25 MR va at end", .op_code = MRC_RDMA_WRITE_ONLY_IMM, .hasMeth = true, .rqmsn = 0, .msn = 0, .hasTseth = false, .txTimestamp = 0, .tsr = false, .hasImmDt = false, .mrcExt_immDt = 0,
+         .va = 0x0000000000101000ULL, .r_key = 0xAAAA, .dmalen = 64, .packet_immDt = 0x1, .payload = buildWritePayload(64, 0xC3),
+         .exp_hasReth = true, .exp_va = 0x0000000000101000ULL, .exp_r_key = 0xAAAA, .exp_dmalen = 64, .exp_hasMeth = true, .exp_rqmsn = 0, .exp_msn = 0, .exp_hasTseth = false, .exp_txTimestamp = 0, .exp_tsr = false, .exp_hasImmDt = true, .exp_immDt = 0x1,
+         .mr_valid = true, .mr_key = 0xAAAA, .mr_base = 0x100000, .mr_len = 0x1000, .exp_keyOk = true, .exp_room = 0},
+        // a region on a packet without RETH: no lookup, nothing checked
+        {.name = "EXH 26 MR, no RETH", .op_code = MRC_ACK, .hasMeth = false, .rqmsn = 0, .msn = 0, .hasTseth = false, .txTimestamp = 0, .tsr = false, .hasImmDt = false, .mrcExt_immDt = 0,
+         .va = 0, .r_key = 0, .dmalen = 0, .packet_immDt = 0, .payload = buildWritePayload(4, 0xC4),
+         .exp_hasReth = false, .exp_va = 0, .exp_r_key = 0, .exp_dmalen = 0, .exp_hasMeth = false, .exp_rqmsn = 0, .exp_msn = 0, .exp_hasTseth = false, .exp_txTimestamp = 0, .exp_tsr = false, .exp_hasImmDt = false, .exp_immDt = 0,
+         .mr_valid = true, .mr_key = 0xAAAA, .mr_base = 0x100000, .mr_len = 0x1000},
     };
 } // namespace
 
@@ -282,6 +338,11 @@ int runRxProcessExhTest()
 
         const std::vector<uint8_t> packet = buildProcessExhPacket(tc);
         tb.metaIn.write(buildExhOpMeta(tc));
+        tb.mr = mrEntry();
+        tb.mr.valid = tc.mr_valid;
+        tb.mr.key   = tc.mr_key;
+        tb.mr.base  = tc.mr_base;
+        tb.mr.len   = tc.mr_len;
 
         std::vector<net_axis<DATA_WIDTH> > words;
         const size_t bytesPerWord = DATA_WIDTH / 8;
@@ -301,7 +362,7 @@ int runRxProcessExhTest()
             tb.input.write(wordToSend);
         }
 
-        for (size_t c = 0; c < words.size() + 2; ++c) tb.tickOneCycle(); // META, then one word per call
+        for (size_t c = 0; c < words.size() + 3; ++c) tb.tickOneCycle(); // META, the region lookup, then one word per call
         failures += !checkExhProcessed(tb, tc, words);
     }
 

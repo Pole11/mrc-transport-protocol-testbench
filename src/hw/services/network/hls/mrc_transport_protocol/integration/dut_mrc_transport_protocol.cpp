@@ -678,6 +678,10 @@ int runMrcTransportProtocolTest()
                     tb.qp_interface.write(c);
                     if (tc.write.reconnect) // a full setup clears the receives: post them again
                         tb.qp_interface.write(qpContext(READY_RECV, c.qp_num, 0, 0, tc.write.recvs ? tc.write.recvs : RECVS, 0xCAFEBEEF));
+                    if (tc.write.mr) { // key, then region = {remote_psn, local_psn}, len = r_key
+                        tb.qp_interface.write(qpContext(READY_RECV, c.qp_num, 0, 0, MR_KEY, QPI_MR_SET_KEY));
+                        tb.qp_interface.write(qpContext(READY_RECV, c.qp_num, (MR_BASE >> 24) & 0xFFFFFF, MR_BASE & 0xFFFFFF, MR_LEN, QPI_MR_SET_REGION));
+                    }
                 }
             for (int i = 0; i < 20; ++i) tb.tickOneCycle();
         }
