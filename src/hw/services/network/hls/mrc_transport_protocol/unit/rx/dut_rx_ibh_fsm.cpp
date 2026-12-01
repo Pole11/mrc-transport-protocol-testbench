@@ -803,11 +803,33 @@ namespace
          .preload = true, .epsn = 0x3400,
          .exp_write = true, .exp_epsn = 0x3400, .exp_maxRcvPsn = 0x33FF, .exp_lowestUnsackedPsn = 0x33FF, .exp_rcvdBytes = 4180, .exp_sackTriggerCnt = 4096, .exp_rqmsn = 1, .exp_error = true,
          .exp_event = true, .exp_event_psn = 0x3400, .exp_nak = AETH_NAK_INVALID_REQ, .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 12},
+        // a MIDDLE sits between a FIRST and a LAST: its message is longer than 2 PMTU
         {.name = "IBH FSM 101 MIDDLE, dmaLen = PMTU + 1", .op_code = MRC_RDMA_WRITE_MIDDLE, .partition_key = 0xFFFF, .dest_qp = 53, .psn = 0x3500, .udp_len = 4140, .dma_len = PMTU + 1,
          .preload = true, .epsn = 0x3500,
-         .exp_write = true, .exp_epsn = 0x3501, .exp_maxRcvPsn = 0x3500, .exp_lowestUnsackedPsn = 0x3500, .exp_rcvdBytes = 4180, .exp_sackTriggerCnt = 4096, .exp_rqmsn = 1,
-         .exp_metaOut = true, .exp_msnInc = 0, .exp_cack = 0x3500,
+         .exp_write = true, .exp_epsn = 0x3500, .exp_maxRcvPsn = 0x34FF, .exp_lowestUnsackedPsn = 0x34FF, .exp_rcvdBytes = 4180, .exp_sackTriggerCnt = 4096, .exp_rqmsn = 1, .exp_error = true,
+         .exp_event = true, .exp_event_psn = 0x3500, .exp_nak = AETH_NAK_INVALID_REQ, .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 12},
+        {.name = "IBH FSM 102 MIDDLE, dmaLen = 2 PMTU", .op_code = MRC_RDMA_WRITE_MIDDLE, .partition_key = 0xFFFF, .dest_qp = 54, .psn = 0x3600, .udp_len = 4140, .dma_len = 2 * PMTU,
+         .preload = true, .epsn = 0x3600,
+         .exp_write = true, .exp_epsn = 0x3600, .exp_maxRcvPsn = 0x35FF, .exp_lowestUnsackedPsn = 0x35FF, .exp_rcvdBytes = 4180, .exp_sackTriggerCnt = 4096, .exp_rqmsn = 1, .exp_error = true,
+         .exp_event = true, .exp_event_psn = 0x3600, .exp_nak = AETH_NAK_INVALID_REQ, .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 12},
+        {.name = "IBH FSM 103 MIDDLE, dmaLen = 2 PMTU + 1", .op_code = MRC_RDMA_WRITE_MIDDLE, .partition_key = 0xFFFF, .dest_qp = 55, .psn = 0x3700, .udp_len = 4140, .dma_len = 2 * PMTU + 1,
+         .preload = true, .epsn = 0x3700,
+         .exp_write = true, .exp_epsn = 0x3701, .exp_maxRcvPsn = 0x3700, .exp_lowestUnsackedPsn = 0x3700, .exp_rcvdBytes = 4180, .exp_sackTriggerCnt = 4096, .exp_rqmsn = 1,
+         .exp_metaOut = true, .exp_msnInc = 0, .exp_cack = 0x3700,
          .exp_regInvalidPsnDropCount = 12},
+        // Table 6-14 length error 4: a message larger than the port supports (MRC_MAX_MSG_SIZE), the LAST payload matches dmaLen
+        {.name = "IBH FSM 104 LAST, dmaLen > 2^31", .op_code = MRC_RDMA_WRITE_LAST, .partition_key = 0xFFFF, .dest_qp = 56, .psn = 0x3800, .udp_len = 1080, .dma_len = 0x80000000u + 1036,
+         .preload = true, .epsn = 0x3800,
+         .exp_write = true, .exp_epsn = 0x3800, .exp_maxRcvPsn = 0x37FF, .exp_lowestUnsackedPsn = 0x37FF, .exp_rcvdBytes = 1120, .exp_sackTriggerCnt = 1036, .exp_rqmsn = 1, .exp_error = true,
+         .exp_event = true, .exp_event_psn = 0x3800, .exp_nak = AETH_NAK_INVALID_REQ, .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 12},
+        // response opcodes (0xCD READ RESPONSE FIRST) and other transport classes (0x0A RC WRITE ONLY) with a new PSN: silently dropped,
+        // no NAK and the QP stays usable (Table 6-11 Unsupported Opcode, Table 6-14 Packet Header Violation)
+        {.name = "IBH FSM 105 response opcode", .op_code = (mrcOpCode) 0xCD, .partition_key = 0xFFFF, .dest_qp = 57, .psn = 0x3900, .udp_len = 1080,
+         .preload = true, .epsn = 0x3900,
+         .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 12},
+        {.name = "IBH FSM 106 RC opcode", .op_code = (mrcOpCode) 0x0A, .partition_key = 0xFFFF, .dest_qp = 58, .psn = 0x3A00, .udp_len = 1080,
+         .preload = true, .epsn = 0x3A00,
+         .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 12},
     };
 } // namespace
 

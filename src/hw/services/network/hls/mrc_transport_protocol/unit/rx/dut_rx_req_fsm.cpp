@@ -44,6 +44,7 @@ namespace
         bool exp_error;
 
         bool timeout; // input is a timeoutIn event for qpn instead of a packet
+        bool wqe;     // input is a wqeErrIn event for qpn instead of a packet
     };
 
     struct ReqFsmTestBench
@@ -55,12 +56,13 @@ namespace
         hls::stream<retransUpdate>            rx2retrans_upd;
         hls::stream<retransmission>           rx2retrans_req;
         hls::stream<ap_uint<16> >             timeoutIn;
+        hls::stream<ap_uint<16> >             wqeErrIn;
         hls::stream<reqErrEvent>              errOut;
 
         void tickOneCycle()
         {
             rx_req_fsm<DATA_WIDTH, RX_REQ_FSM_INSTID>(metaIn, stateTable_rsp, stateTable_req,
-                                                      rxClearTimer_req, rx2retrans_upd, rx2retrans_req, timeoutIn, errOut);
+                                                      rxClearTimer_req, rx2retrans_upd, rx2retrans_req, timeoutIn, wqeErrIn, errOut);
         }
     };
 
@@ -83,6 +85,8 @@ namespace
         m.raw      = tc.syndrome;
         if (tc.timeout)
             tb.timeoutIn.write(tc.qpn);
+        else if (tc.wqe)
+            tb.wqeErrIn.write(tc.qpn);
         else
             tb.metaIn.write(m);
 
@@ -143,7 +147,79 @@ namespace
         // the QP is already in ERROR: nothing happens
         {.name = "REQ 10 timeout invalid QP", .syndrome = 0x00, .qpn = 6,   .psn = 0,     .unack_psn = 0x100, .max_psn_sent = 0x105, .valid = false,
          .exp_state_write = false, .exp_release = false, .exp_timer = false, .exp_error = false, .timeout = true},
+
+        // Local Operation Error - WQE (Table 6-11): QP in ERROR, state written, timer stopped; nothing if already in ERROR
+        {.name = "REQ 11 bad WQE valid QP",   .syndrome = 0x00, .qpn = 5,   .psn = 0,     .unack_psn = 0x100, .max_psn_sent = 0x105, .valid = true,
+         .exp_state_write = true,  .exp_release = false, .exp_timer = true,  .exp_error = true,  .timeout = false, .wqe = true},
+        {.name = "REQ 12 bad WQE invalid QP", .syndrome = 0x00, .qpn = 6,   .psn = 0,     .unack_psn = 0x100, .max_psn_sent = 0x105, .valid = false,
+         .exp_state_write = false, .exp_release = false, .exp_timer = false, .exp_error = false, .timeout = false, .wqe = true},
+        // reserved NAK code (0x05-0x1F) or reserved type (0b10): malformed, silently dropped (IBTA C9-120, C9-135)
+        {.name = "REQ 13 NAK reserved code 0x05", .syndrome = 0x65, .qpn = 5, .psn = 0x103, .unack_psn = 0x100, .max_psn_sent = 0x105, .valid = true,
+         .exp_state_write = false, .exp_release = false, .exp_timer = false, .exp_error = false},
+        {.name = "REQ 14 NAK reserved code 0x1F", .syndrome = 0x7F, .qpn = 5, .psn = 0x103, .unack_psn = 0x100, .max_psn_sent = 0x105, .valid = true,
+         .exp_state_write = false, .exp_release = false, .exp_timer = false, .exp_error = false},
+        {.name = "REQ 15 reserved type 0b10",     .syndrome = 0x41, .qpn = 5, .psn = 0x103, .unack_psn = 0x100, .max_psn_sent = 0x105, .valid = true,
+         .exp_state_write = false, .exp_release = false, .exp_timer = false, .exp_error = false},
+        // NAK Invalid RD Request (0x04) is a defined code: Class B like the others
+        {.name = "REQ 16 NAK code 0x04",          .syndrome = 0x64, .qpn = 5, .psn = 0x103, .unack_psn = 0x100, .max_psn_sent = 0x105, .valid = true,
+         .exp_state_write = true,  .exp_release = false, .exp_timer = true,  .exp_error = true},
     };
+
+    // one NACK through LOAD and PROCESS, the state read answered with (unack, maxSent, retries, valid)
+    struct StepResult { size_t writes, errors, retrans; reqStateReq write; };
+
+    StepResult nackStep(ReqFsmTestBench& tb, uint32_t qpn, uint32_t npsn, uint32_t unack, uint32_t maxSent, uint8_t retries)
+    {
+        mrcCtrlMeta<DATA_WIDTH> m;
+        m.op_code  = MRC_NACK;
+        m.dest_qp  = qpn;
+        m.psn      = npsn;
+        m.lengthOk = true;
+        m.raw      = 0;
+        mrcSet8 (m.raw, 2,  (ap_uint<8>) NACK_TRIMMED);
+        mrcSet24(m.raw, 13, (ap_uint<24>) npsn);
+        tb.metaIn.write(m);
+
+        tb.tickOneCycle();
+        if (!tb.stateTable_req.empty()) tb.stateTable_req.read();
+        tb.stateTable_rsp.write(reqStateRsp(unack, maxSent, retries, true));
+        tb.tickOneCycle();
+
+        StepResult r = {tb.stateTable_req.size(), tb.errOut.size(), tb.rx2retrans_req.size(), reqStateReq()};
+        if (!tb.stateTable_req.empty()) r.write = tb.stateTable_req.read();
+        while (!tb.stateTable_req.empty())   tb.stateTable_req.read();
+        while (!tb.rxClearTimer_req.empty()) tb.rxClearTimer_req.read();
+        while (!tb.errOut.empty())           tb.errOut.read();
+        while (!tb.rx2retrans_req.empty())   tb.rx2retrans_req.read();
+        return r;
+    }
+
+    // retry counter (Table 7-3): only NACKs of unack_psn count
+    int runNackRetryChecks(ReqFsmTestBench& tb)
+    {
+        int failures = 0;
+        auto expect = [&](const std::string& name, size_t got, size_t exp) {
+            if (got != exp) { std::cerr << "[FAIL " << name << "] " << got << " != " << exp << std::endl; ++failures; }
+        };
+        StepResult r;
+
+        r = nackStep(tb, 8, 0x402, 0x400, 0x405, 7);
+        expect("REQ 17 NACK not head, retries = max: retrans", r.retrans, 1);
+        expect("REQ 17 NACK not head, retries = max: writes",  r.writes, 0);
+        expect("REQ 17 NACK not head, retries = max: errors",  r.errors, 0);
+
+        r = nackStep(tb, 8, 0x400, 0x400, 0x405, 3);
+        expect("REQ 18 NACK head: retrans",       r.retrans, 1);
+        expect("REQ 18 NACK head: writes",        r.writes, 1);
+        expect("REQ 18 NACK head: write.retries", r.write.retries, 4);
+
+        r = nackStep(tb, 8, 0x400, 0x400, 0x405, 7);
+        expect("REQ 19 NACK head, retries = max: retrans",     r.retrans, 0);
+        expect("REQ 19 NACK head, retries = max: write.error", r.write.error, true);
+        expect("REQ 19 NACK head, retries = max: errors",      r.errors, 1);
+
+        return failures;
+    }
 } // namespace
 
 int runRxReqFsmTest()
@@ -157,6 +233,7 @@ int runRxReqFsmTest()
         std::cout << "\n" << tc.name << "\n" << std::endl;
         failures += !runAndCheck(tb, tc);
     }
+    failures += runNackRetryChecks(tb);
 
     return failures;
 }
