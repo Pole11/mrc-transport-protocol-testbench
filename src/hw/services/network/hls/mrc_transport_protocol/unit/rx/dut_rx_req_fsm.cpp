@@ -16,6 +16,7 @@
 // 3. rx2retrans_upd    release up to cack_psn (transport ACK only)
 // 4. rx2retrans_req    retransmission of a NACKed PSN
 // 5. errOut            QP in ERROR
+// a Local ACK Timeout retry limit exceeded (timeoutIn) is processed like a packet
 // a packet for a QP whose state says valid = false produces only the read
 
 namespace
@@ -41,6 +42,8 @@ namespace
         bool exp_release;
         bool exp_timer;
         bool exp_error;
+
+        bool timeout; // input is a timeoutIn event for qpn instead of a packet
     };
 
     struct ReqFsmTestBench
@@ -51,12 +54,13 @@ namespace
         hls::stream<rxTimerUpdate>            rxClearTimer_req;
         hls::stream<retransUpdate>            rx2retrans_upd;
         hls::stream<retransmission>           rx2retrans_req;
+        hls::stream<ap_uint<16> >             timeoutIn;
         hls::stream<reqErrEvent>              errOut;
 
         void tickOneCycle()
         {
             rx_req_fsm<DATA_WIDTH, RX_REQ_FSM_INSTID>(metaIn, stateTable_rsp, stateTable_req,
-                                                      rxClearTimer_req, rx2retrans_upd, rx2retrans_req, errOut);
+                                                      rxClearTimer_req, rx2retrans_upd, rx2retrans_req, timeoutIn, errOut);
         }
     };
 
@@ -77,7 +81,10 @@ namespace
         m.psn      = tc.psn;
         m.lengthOk = true;
         m.raw      = tc.syndrome;
-        tb.metaIn.write(m);
+        if (tc.timeout)
+            tb.timeoutIn.write(tc.qpn);
+        else
+            tb.metaIn.write(m);
 
         // LOAD: the read of dest_qp, answered like the state table does
         tb.tickOneCycle();
@@ -123,6 +130,19 @@ namespace
         // dest_qp 0x010005: the state read keeps 16 bits and gets QP 5's state (valid), but the QP does not exist
         {.name = "REQ 06 ACK qpn 0x010005", .syndrome = 0x1F, .qpn = 0x010005, .psn = 0x102, .unack_psn = 0x100, .max_psn_sent = 0x105, .valid = true,
          .exp_state_write = false, .exp_release = false, .exp_timer = false, .exp_error = false},
+
+        // Ghost Acknowledge (Table 6-11): NAK of 0x0FF, already acknowledged (unack 0x100), silently dropped
+        {.name = "REQ 07 NAK ghost psn",    .syndrome = 0x61, .qpn = 5,     .psn = 0x0FF, .unack_psn = 0x100, .max_psn_sent = 0x105, .valid = true,
+         .exp_state_write = false, .exp_release = false, .exp_timer = false, .exp_error = false},
+        // NAK PSN Sequence Error: not applicable in MRC (Table 6-11), ignored
+        {.name = "REQ 08 NAK PSN seq err",  .syndrome = 0x60, .qpn = 5,     .psn = 0x103, .unack_psn = 0x100, .max_psn_sent = 0x105, .valid = true,
+         .exp_state_write = false, .exp_release = false, .exp_timer = false, .exp_error = false},
+        // Local ACK Timeout retry limit exceeded (Table 6-11): QP in ERROR, state written, timer stopped
+        {.name = "REQ 09 timeout valid QP", .syndrome = 0x00, .qpn = 5,     .psn = 0,     .unack_psn = 0x100, .max_psn_sent = 0x105, .valid = true,
+         .exp_state_write = true,  .exp_release = false, .exp_timer = true,  .exp_error = true,  .timeout = true},
+        // the QP is already in ERROR: nothing happens
+        {.name = "REQ 10 timeout invalid QP", .syndrome = 0x00, .qpn = 6,   .psn = 0,     .unack_psn = 0x100, .max_psn_sent = 0x105, .valid = false,
+         .exp_state_write = false, .exp_release = false, .exp_timer = false, .exp_error = false, .timeout = true},
     };
 } // namespace
 
