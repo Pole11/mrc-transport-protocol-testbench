@@ -15,7 +15,7 @@
 
 // it receives:
 // 1. metadata          (op_code, partition_key, dest_qp, psn, validPSN, numPkg, ar = BTH.a, rtx, ts)
-// 2. udpInfoIn         (length, entropy, ecn of the request)
+// 2. udpInfoIn         (length, entropy, ecn, dscp of the request: DSCP 10 / 11 marks a packet trimmed by a switch, 7.5.3)
 // 3. exhMetaFifo       (numPkg, rqmsn: METH RQMSN, checked against the head on WriteIMMs, txTimestamp: TSETH, reflected in the SACK,
 //                       dmaLen: RETH DMA length, checked against the payload, Table 6-14 length errors)
 // 4. probeIn           (qpn, probeId, entropy, txTimestamp): Reliability Probes, answered with a SACK pr = 1
@@ -25,9 +25,11 @@
 // 2. metaOut                   (ibhMeta in, plus msnInc, immInc, cack, ackReq = Transport ACK, sackReq = SACK, rqmsnHead = head before the packet)
 // 3. ibhEventFifo              (qpn, psn, validPsn, isNak, nakCode)
 // 4. sackOut                   (qpn, cack, ackPsnOffset, sackOffset, sackBitmap, entropy, m, pr, rtx, txTimestamp, oooCount, rcvdBytes)
-// 5. ibhDropFifo
-// 6. ibhDropMetaFifo           (isDrop, ackOnly)
-// 7. regInvalidPsnDropCount
+// 5. nackOut                   (qpn, psn, reason, entropy, rtx, txTimestamp, udpLen): NACK PSN_OOR_WINDOW for a Write out of the window,
+//                              NACK TRIMMED / TRIMMED_LASTHOP for a trimmed Write with a new PSN, udpLen = its length before trimming
+// 6. ibhDropFifo
+// 7. ibhDropMetaFifo           (isDrop, ackOnly)
+// 8. regInvalidPsnDropCount
 
 namespace
 {
@@ -53,6 +55,7 @@ namespace
         int64_t dma_len = -1; // input: exhMetaFifo, RETH DMA length. -1 = a legal one: the payload for ONLY, PMTU + payload for LAST, 1 MB for FIRST / MIDDLE
         bool key_bad = false; // input: exhMetaFifo.keyOk = !key_bad, RETH.r_key against the QP's memory region
         int64_t room = -1;    // input: exhMetaFifo.room, bytes of the region from RETH.va. -1 = no region (all ones)
+        uint8_t dscp = 0;     // input: udpInfoIn.dscp, IP DSCP (DSCP_TRIMMED / DSCP_TRIMMED_LASTHOP: trimmed by a switch)
 
         // input: state of dest_qp in the state table, written before the packet (like a QP setup) if preload
         bool preload;
@@ -105,6 +108,9 @@ namespace
         bool exp_isDrop;
         bool exp_ackOnly;
         uint32_t exp_regInvalidPsnDropCount;
+
+        // expected: nackOut, the NACK reason (mrcNackReason), 0 = no NACK. psn, entropy, rtx and txTimestamp are the packet's
+        uint8_t exp_nack = 0;
     };
 
     struct RxIbhFsmTestBench
@@ -122,6 +128,7 @@ namespace
         hls::stream<ibhMeta>        metaOut;
         hls::stream<ackEvent>       ibhEventFifo;
         hls::stream<sackEvent>      sackOut;
+        hls::stream<nackEvent>      nackOut;
         hls::stream<bool>           ibhDropFifo;
         hls::stream<fwdPolicy>      ibhDropMetaFifo;
         //hls::stream<ap_uint<16> >   stateTableInv;
@@ -147,6 +154,7 @@ namespace
                 metaOut,
                 ibhEventFifo,
                 sackOut,
+                nackOut,
                 ibhDropFifo,
                 ibhDropMetaFifo,
                 //stateTableInv,
@@ -324,6 +332,20 @@ namespace
             expect("sack.rcvdBytes",    e.rcvdBytes,    (tc.exp_rcvdBytes + 255) >> 8); // 256 B units, rounded up
         }
 
+        // nackOut: out of the window (Table 7-3) or trimmed (7.5.3). Only a trimmed NACK carries the UDP length (7.5.5.6)
+        expect("nackOut count", tb.nackOut.size(), tc.exp_nack ? 1 : 0);
+        if (tc.exp_nack && !tb.nackOut.empty()) {
+            const nackEvent e = tb.nackOut.read();
+            const bool trimNack = tc.exp_nack == NACK_TRIMMED || tc.exp_nack == NACK_TRIMMED_LASTHOP;
+            expect("nack.qpn",         e.qpn,         tc.dest_qp);
+            expect("nack.psn",         e.psn,         tc.psn);
+            expect("nack.reason",      e.reason,      tc.exp_nack);
+            expect("nack.entropy",     e.entropy,     entropy);
+            expect("nack.rtx",         e.rtx,         tc.rtx);
+            expect("nack.txTimestamp", e.txTimestamp, txTimestamp);
+            expect("nack.udpLen",      e.udpLen,      trimNack ? tc.udp_len : 0);
+        }
+
         // ibhEventFifo: duplicates (ACK with epsn - 1) and WriteIMMs beyond max_wimm_inflight (NAK Invalid Request with psn)
         expect("event count", tb.ibhEventFifo.size(), tc.exp_event ? 1 : 0);
         if (tc.exp_event && !tb.ibhEventFifo.empty()) {
@@ -356,6 +378,7 @@ namespace
         while (!tb.metaOut.empty())         tb.metaOut.read();
         while (!tb.ibhEventFifo.empty())    tb.ibhEventFifo.read();
         while (!tb.sackOut.empty())         tb.sackOut.read();
+        while (!tb.nackOut.empty())         tb.nackOut.read();
         while (!tb.ibhDropFifo.empty())     tb.ibhDropFifo.read();
         while (!tb.ibhDropMetaFifo.empty()) tb.ibhDropMetaFifo.read();
         while (!tb.metaIn.empty())          tb.metaIn.read();
@@ -376,7 +399,7 @@ namespace
     // bit i of the maps is psn epsn + i. The state persists between rows (bench state table), so the rows must stay in this order
     // accepted packets: drop false, policy (false, false).
     // duplicates (bit already set or behind epsn): drop, policy (false, true), ACK epsn - 1, state written back (rcvd_bytes counted, sack_trigger_cnt reset)
-    // out of window (epsn + 128 or more ahead): drop, policy (true, false), nothing else.
+    // out of window (epsn + 128 or more ahead): a Write of a valid QP is NACKed PSN_OOR_WINDOW (Table 7-3), drop, policy (true, false), nothing written.
     // preloaded QPs start like after a QP setup: lowest_unsacked_psn = epsn - 1, counters 0, max_rcv_psn from the bitmap.
     // rows: designated initializers in the order of IbhFsmTestCase, a field that is not listed is 0 / false.
     // one line per group: packet, preloaded state, expected state write, expected metaOut, expected event and drop
@@ -413,9 +436,9 @@ namespace
          .exp_write = true, .exp_epsn = 0x106, .exp_maxRcvPsn = 0x105, .exp_lowestUnsackedPsn = 0x145, .exp_rcvdBytes = 16200,
          .exp_event = true, .exp_event_psn = 0x105, .exp_drop = true, .exp_ackOnly = true, .exp_regInvalidPsnDropCount = 3},
         {.name = "IBH FSM 10 epsn + 128", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 1, .psn = 0x186, .ar = true, .udp_len = 1080,
-         .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 4},
+         .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 4, .exp_nack = NACK_PSN_OOR_WINDOW},
         {.name = "IBH FSM 11 far ahead", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 1, .psn = 0x500000, .ar = true, .udp_len = 1080,
-         .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 5},
+         .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 5, .exp_nack = NACK_PSN_OOR_WINDOW},
         {.name = "IBH FSM 12 epsn + 127 ONLY a", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 1, .psn = 0x185, .ar = true, .udp_len = 1080,
          .exp_write = true, .exp_epsn = 0x106, .exp_bitmap = BIT(127), .exp_lastmap = BIT(127), .exp_prevAr = true, .exp_maxRcvPsn = 0x185, .exp_lowestUnsackedPsn = 0x185, .exp_rcvdBytes = 17320,
          .exp_metaOut = true, .exp_msnInc = 0, .exp_sackReq = true, .exp_cack = 0x105, .exp_sackOffset = 64, .exp_oooCount = 1,
@@ -551,7 +574,8 @@ namespace
          .exp_write = true, .exp_epsn = 0x203, .exp_maxRcvPsn = 0x202, .exp_lowestUnsackedPsn = 0x242, .exp_rcvdBytes = 4480, .exp_rqmsn = 3,
          .exp_event = true, .exp_event_psn = 0x202, .exp_drop = true, .exp_ackOnly = true, .exp_regInvalidPsnDropCount = 8},
         // receive WQEs: every WriteIMM completion consumes one. A packet that completes more WriteIMMs than the receives left:
-        // NAK Remote Operational Error with the packet psn, packet dropped, no metaOut, none of its completions released, QP to ERROR (6.3.3, Table 6-15)
+        // NAK Remote Operational Error with the PSN of the first released WriteIMM that finds no receive WQE (the packet psn when it is the
+        // only one), packet dropped, no metaOut, none of its completions released, QP to ERROR (6.3.3, Table 6-15)
         {.name = "IBH FSM 43 IMM ahead of hole, 1 recv", .op_code = MRC_RDMA_WRITE_ONLY_IMM, .partition_key = 0xFFFF, .dest_qp = 10, .psn = 0xA01, .udp_len = 1080, .rqmsn = 2,
          .preload = true, .epsn = 0xA00, .recvs = 1,
          .exp_write = true, .exp_epsn = 0xA00, .exp_bitmap = BIT(1), .exp_lastmap = BIT(1), .exp_immmap = BIT(1), .exp_maxRcvPsn = 0xA01, .exp_lowestUnsackedPsn = 0x9FF, .exp_rcvdBytes = 1120, .exp_sackTriggerCnt = 1032, .exp_rqmsn = 1, .exp_recvsUsed = 0,
@@ -559,7 +583,7 @@ namespace
          .exp_regInvalidPsnDropCount = 8},
         {.name = "IBH FSM 44 IMM closes hole, 2 cpl 1 recv", .op_code = MRC_RDMA_WRITE_ONLY_IMM, .partition_key = 0xFFFF, .dest_qp = 10, .psn = 0xA00, .udp_len = 1080, .rqmsn = 1,
          .exp_write = true, .exp_epsn = 0xA02, .exp_maxRcvPsn = 0xA01, .exp_lowestUnsackedPsn = 0xA01, .exp_rcvdBytes = 2240, .exp_sackTriggerCnt = 2064, .exp_rqmsn = 3, .exp_error = true, .exp_recvsUsed = 0,
-         .exp_event = true, .exp_event_psn = 0xA00, .exp_nak = AETH_NAK_REMOTE_OP_ERR, .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 8},
+         .exp_event = true, .exp_event_psn = 0xA01, .exp_nak = AETH_NAK_REMOTE_OP_ERR, .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 8},
         {.name = "IBH FSM 45 plain ONLY, no recv", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 11, .psn = 0xB00, .udp_len = 1080,
          .preload = true, .epsn = 0xB00,
          .exp_write = true, .exp_epsn = 0xB01, .exp_maxRcvPsn = 0xB00, .exp_lowestUnsackedPsn = 0xB00, .exp_rcvdBytes = 1120, .exp_sackTriggerCnt = 1036, .exp_rqmsn = 1, .exp_recvsUsed = 0,
@@ -621,9 +645,9 @@ namespace
          .exp_write = true, .exp_epsn = 0xD02, .exp_bitmap = BIT(1), .exp_lastmap = BIT(1), .exp_prevAr = true, .exp_maxRcvPsn = 0xD03, .exp_lowestUnsackedPsn = 0xD41, .exp_rcvdBytes = 4480,
          .exp_metaOut = true, .exp_msnInc = 1, .exp_sackReq = true, .exp_ackReq = true, .exp_cack = 0xD01, .exp_oooCount = 1,
          .exp_regInvalidPsnDropCount = 9},
-        // CE (and a) on packets dropped without touching the state: no SACK. 59 has an old PSN: with a new one it is NAKed (row 87)
+        // CE (and a) on packets dropped without touching the state: no SACK (58 is NACKed). 59 has an old PSN: with a new one it is NAKed (row 87)
         {.name = "IBH FSM 58 ECN out of window", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 13, .psn = 0xD82, .ar = true, .ecn = true, .udp_len = 1080,
-         .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 10},
+         .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 10, .exp_nack = NACK_PSN_OOR_WINDOW},
         {.name = "IBH FSM 59 ECN unsupported opcode, old PSN", .op_code = MRC_EP_REQ, .partition_key = 0xFFFF, .dest_qp = 13, .psn = 0xD00, .ar = true, .ecn = true, .udp_len = 1080,
          .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 10},
         {.name = "IBH FSM 60 ECN 24-bit QPN aliasing QP 13", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 0x01000D, .psn = 0xD02, .ar = true, .ecn = true, .udp_len = 1080,
@@ -738,13 +762,13 @@ namespace
          .preload = true, .epsn = 0x2800,
          .exp_write = true, .exp_epsn = 0x2800, .exp_maxRcvPsn = 0x27FF, .exp_lowestUnsackedPsn = 0x27FF, .exp_rcvdBytes = 80, .exp_sackTriggerCnt = 1024, .exp_rqmsn = 1, .exp_error = true,
          .exp_event = true, .exp_event_psn = 0x2800, .exp_nak = AETH_NAK_INVALID_REQ, .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 10},
-        // a length error on an old PSN is a duplicate (ACK epsn - 1 and SACK), out of the window it is dropped silently
+        // a length error on an old PSN is a duplicate (ACK epsn - 1 and SACK), out of the window it is NACKed PSN_OOR_WINDOW, not checked
         {.name = "IBH FSM 85 bad length duplicate", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 38, .psn = 0x2600, .udp_len = 92, .dma_len = 45,
          .exp_write = true, .exp_epsn = 0x2601, .exp_maxRcvPsn = 0x2600, .exp_lowestUnsackedPsn = 0x2640, .exp_rcvdBytes = 264, .exp_rqmsn = 1,
          .exp_sackOffset = 0, .exp_oooCount = 0,
          .exp_event = true, .exp_event_psn = 0x2600, .exp_drop = true, .exp_ackOnly = true, .exp_regInvalidPsnDropCount = 11},
         {.name = "IBH FSM 86 bad length out of window", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 38, .psn = 0x2681, .udp_len = 92, .dma_len = 0,
-         .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 12},
+         .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 12, .exp_nack = NACK_PSN_OOR_WINDOW},
         // unsupported opcode (Table 6-14 "Same as RC") on a new PSN, in order or ahead: NAK Invalid Request, QP to ERROR, no SACK.
         // On a PSN out of the window or already received (bit set): dropped silently, nothing written
         {.name = "IBH FSM 87 unsupported opcode, a + CE", .op_code = (mrcOpCode) 0xC4, .partition_key = 0xFFFF, .dest_qp = 41, .psn = 0x2900, .ar = true, .ecn = true, .udp_len = 1080,
@@ -859,6 +883,29 @@ namespace
          .exp_write = true, .exp_epsn = 0x3F01, .exp_maxRcvPsn = 0x3F00, .exp_lowestUnsackedPsn = 0x3F00, .exp_rcvdBytes = 84, .exp_sackTriggerCnt = 1024,
          .exp_metaOut = true, .exp_msnInc = 1, .exp_cack = 0x3F00,
          .exp_regInvalidPsnDropCount = 12},
+        // trimmed by a switch (IP DSCP 10 / 11, 7.5.3): a Write of a valid QP with a new PSN is NACKed TRIMMED / TRIMMED_LASTHOP with its
+        // psn, entropy, rtx, tx_timestamp and UDP length (before trimming), and dropped. No placement, no semantic check, nothing written:
+        // bitmap, rcvd_bytes and sack_trigger_cnt are untouched (114 is accepted as if the trims never came). The drop counter does not move
+        {.name = "IBH FSM 112 trimmed in order", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 64, .psn = 0x4000, .ar = true, .rtx = true, .ts = true, .udp_len = 1084, .dscp = DSCP_TRIMMED,
+         .preload = true, .epsn = 0x4000,
+         .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 12, .exp_nack = NACK_TRIMMED},
+        {.name = "IBH FSM 113 trimmed last hop, ahead", .op_code = MRC_RDMA_WRITE_MIDDLE, .partition_key = 0xFFFF, .dest_qp = 64, .psn = 0x4005, .udp_len = 4140, .dscp = DSCP_TRIMMED_LASTHOP,
+         .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 12, .exp_nack = NACK_TRIMMED_LASTHOP},
+        // DSCP 12 is not a trimmed codepoint: a normal packet
+        {.name = "IBH FSM 114 full packet after the trims", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 64, .psn = 0x4000, .ar = true, .udp_len = 1080, .dscp = 12,
+         .exp_write = true, .exp_epsn = 0x4001, .exp_maxRcvPsn = 0x4000, .exp_lowestUnsackedPsn = 0x4040, .exp_rcvdBytes = 1120,
+         .exp_metaOut = true, .exp_msnInc = 1, .exp_sackReq = true, .exp_ackReq = true, .exp_cack = 0x4000,
+         .exp_regInvalidPsnDropCount = 12},
+        // a trimmed copy of a PSN already received is a duplicate like any other (ACK and SACK), but its bytes are not counted
+        {.name = "IBH FSM 115 trimmed duplicate", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 64, .psn = 0x4000, .udp_len = 1080, .dscp = DSCP_TRIMMED,
+         .exp_write = true, .exp_epsn = 0x4001, .exp_maxRcvPsn = 0x4000, .exp_lowestUnsackedPsn = 0x4040, .exp_rcvdBytes = 1120,
+         .exp_event = true, .exp_event_psn = 0x4000, .exp_drop = true, .exp_ackOnly = true, .exp_regInvalidPsnDropCount = 13},
+        // out of the window it is PSN_OOR_WINDOW, without the UDP length
+        {.name = "IBH FSM 116 trimmed out of window", .op_code = MRC_RDMA_WRITE_ONLY, .partition_key = 0xFFFF, .dest_qp = 64, .psn = 0x4081, .udp_len = 1080, .dscp = DSCP_TRIMMED,
+         .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 14, .exp_nack = NACK_PSN_OOR_WINDOW},
+        // not a Write: no NACK and, since a trimmed packet gets no semantic check, no NAK Invalid Request either. Silently dropped
+        {.name = "IBH FSM 117 trimmed unsupported opcode", .op_code = (mrcOpCode) 0xC4, .partition_key = 0xFFFF, .dest_qp = 64, .psn = 0x4001, .udp_len = 1080, .dscp = DSCP_TRIMMED,
+         .exp_drop = true, .exp_isDrop = true, .exp_regInvalidPsnDropCount = 14},
     };
 } // namespace
 
@@ -875,6 +922,7 @@ static int runProbeChecks(RxIbhFsmTestBench& tb)
     auto noSideOutputs = [&]() {
         expect("metaOut count",         tb.metaOut.size(),         0);
         expect("event count",           tb.ibhEventFifo.size(),    0);
+        expect("nackOut count",         tb.nackOut.size(),         0);
         expect("ibhDropFifo count",     tb.ibhDropFifo.size(),     0);
         expect("ibhDropMetaFifo count", tb.ibhDropMetaFifo.size(), 0);
         if (!tb.probeIn.empty())        fail("probeIn not consumed");
@@ -886,6 +934,7 @@ static int runProbeChecks(RxIbhFsmTestBench& tb)
         while (!tb.ibhDropFifo.empty())     tb.ibhDropFifo.read();
         while (!tb.ibhDropMetaFifo.empty()) tb.ibhDropMetaFifo.read();
         while (!tb.sackOut.empty())         tb.sackOut.read();
+        while (!tb.nackOut.empty())         tb.nackOut.read();
         while (!tb.probeIn.empty())         tb.probeIn.read();
         while (!tb.stateTable_rsp.empty())  tb.stateTable_rsp.read();
         tb.reads = 0;
@@ -1013,7 +1062,7 @@ int runRxIbhFsmTest()
         }
         tb.stateTable[tc.dest_qp & 0xFFFF].recvsPosted += tc.post; // like qp_interface does on a post
         tb.metaIn.write(buildIbhMeta(tc));
-        tb.udpInfoIn.write(rxUdpInfo(tc.udp_len, rowEntropy(tcIndex), tc.ecn));
+        tb.udpInfoIn.write(rxUdpInfo(tc.udp_len, rowEntropy(tcIndex), tc.ecn, tc.dscp));
         exhMeta em(1, tc.rqmsn, rowTimestamp(tcIndex), rowDmaLen(tc));
         em.keyOk = !tc.key_bad;
         if (tc.room >= 0) em.room = (uint32_t) tc.room;

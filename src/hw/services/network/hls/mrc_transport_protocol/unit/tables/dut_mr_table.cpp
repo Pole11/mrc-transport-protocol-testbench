@@ -81,6 +81,21 @@ int runMrTableTest()
     expect("MR 06 cleared: valid", e.valid, false);
     expect("MR 06 cleared: key",   e.key,   0);
 
+    // MR 07: the local source buffer table (KIND 1) is a separate table: setting it leaves the remote one alone
+    hls::stream<ap_uint<16> > lreq;
+    hls::stream<mrEntry>      lrsp;
+    hls::stream<ifMrReq>      lupd;
+    lupd.write(ifMrReq(3, MR_SET_REGION, 0x40000, 0x2000));
+    mr_table<MR_TABLE_INSTID, 1>(lreq, lrsp, lupd);
+    lreq.write(3);
+    mr_table<MR_TABLE_INSTID, 1>(lreq, lrsp, lupd);
+    e = lrsp.empty() ? mrEntry() : lrsp.read();
+    expect("MR 07 local: valid", e.valid, true);
+    expect("MR 07 local: base",  e.base,  0x40000);
+    expect("MR 07 local: len",   e.len,   0x2000);
+    e = tb.lookup(3);
+    expect("MR 07 remote untouched: valid", e.valid, false);
+
     if (!tb.rsp.empty()) { std::cerr << "[FAIL MR] responses left" << std::endl; ++failures; }
     return failures;
 }

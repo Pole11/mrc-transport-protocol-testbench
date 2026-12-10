@@ -20,6 +20,7 @@ int main()
     const int runImmTableTestResult = runImmTableTest();
     const int runMrTableTestResult = runMrTableTest();
     const int runRxReqFsmTestResult = runRxReqFsmTest();
+    const int runLocalReqHandlerTestResult = runLocalReqHandlerTest();
     const int runRocev2TestResult = runRocev2Test();
 
     std::cout << std::endl << "-- RECAP --" << std::endl;
@@ -104,6 +105,11 @@ int main()
     else
         std::cerr << "[FAIL] rx_req_fsm test\n";
 
+    if (runLocalReqHandlerTestResult == 0)
+        std::cout << "[PASS] local_req_handler test\n";
+    else
+        std::cerr << "[FAIL] local_req_handler test\n";
+
     if (runRocev2TestResult == 0)
         std::cout << "[PASS] rocev2 test\n";
     else
@@ -125,5 +131,6 @@ int main()
         runImmTableTestResult ||
         runMrTableTestResult ||
         runRxReqFsmTestResult ||
+        runLocalReqHandlerTestResult ||
         runRocev2TestResult;
 }

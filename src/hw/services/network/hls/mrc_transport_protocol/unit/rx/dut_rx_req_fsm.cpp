@@ -45,6 +45,7 @@ namespace
 
         bool timeout; // input is a timeoutIn event for qpn instead of a packet
         bool wqe;     // input is a wqeErrIn event for qpn instead of a packet
+        bool prot;    // with wqe: the event is a Local Memory Protection Error
     };
 
     struct ReqFsmTestBench
@@ -56,7 +57,7 @@ namespace
         hls::stream<retransUpdate>            rx2retrans_upd;
         hls::stream<retransmission>           rx2retrans_req;
         hls::stream<ap_uint<16> >             timeoutIn;
-        hls::stream<ap_uint<16> >             wqeErrIn;
+        hls::stream<wqeErr>                   wqeErrIn;
         hls::stream<reqErrEvent>              errOut;
 
         void tickOneCycle()
@@ -86,7 +87,7 @@ namespace
         if (tc.timeout)
             tb.timeoutIn.write(tc.qpn);
         else if (tc.wqe)
-            tb.wqeErrIn.write(tc.qpn);
+            tb.wqeErrIn.write(wqeErr(tc.qpn, tc.prot));
         else
             tb.metaIn.write(m);
 
@@ -104,6 +105,8 @@ namespace
         expect("releases",        tb.rx2retrans_upd.size(),   tc.exp_release);
         expect("timer updates",   tb.rxClearTimer_req.size(), tc.exp_timer);
         expect("error events",    tb.errOut.size(),           tc.exp_error);
+        if (tc.wqe && !tb.errOut.empty()) // the reason reported for a work request that is not sent
+            expect("error type", tb.errOut.read().type, tc.prot ? REQ_ERR_LOCAL_PROT : REQ_ERR_LOCAL_WQE);
         expect("retransmissions", tb.rx2retrans_req.size(),   0);
         if (!tb.stateTable_rsp.empty()) fail("state response not consumed");
 
@@ -163,6 +166,11 @@ namespace
         // NAK Invalid RD Request (0x04) is a defined code: Class B like the others
         {.name = "REQ 16 NAK code 0x04",          .syndrome = 0x64, .qpn = 5, .psn = 0x103, .unack_psn = 0x100, .max_psn_sent = 0x105, .valid = true,
          .exp_state_write = true,  .exp_release = false, .exp_timer = true,  .exp_error = true},
+        // Local Memory Protection Error (Table 6-11): like a bad WQE, QP in ERROR, state written, timer stopped
+        {.name = "REQ 20 local protection valid QP",   .syndrome = 0x00, .qpn = 5, .psn = 0, .unack_psn = 0x100, .max_psn_sent = 0x105, .valid = true,
+         .exp_state_write = true,  .exp_release = false, .exp_timer = true,  .exp_error = true,  .timeout = false, .wqe = true, .prot = true},
+        {.name = "REQ 21 local protection invalid QP", .syndrome = 0x00, .qpn = 6, .psn = 0, .unack_psn = 0x100, .max_psn_sent = 0x105, .valid = false,
+         .exp_state_write = false, .exp_release = false, .exp_timer = false, .exp_error = false, .timeout = false, .wqe = true, .prot = true},
     };
 
     // one NACK through LOAD and PROCESS, the state read answered with (unack, maxSent, retries, valid)

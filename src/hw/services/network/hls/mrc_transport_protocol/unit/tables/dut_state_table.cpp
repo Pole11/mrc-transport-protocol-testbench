@@ -1,6 +1,7 @@
 #include <cstdint>
 #include <algorithm>
 #include <iostream>
+#include <map>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -22,6 +23,8 @@
 // 2. stateTable2rxCtrl_rsp        unack_psn, max_psn_sent = req_next_psn - 1, retries, error
 // 3. stateTable2txIbh_rsp         the whole entry
 // 4. stateTable2qpi_rsp           the whole entry
+// 5. stateTable2evt               qpStateEvent in the call that serves the request: (qpn, true) when an RX / CTRL write with error moves a QP
+//                                 that was not in ERROR to ERROR, (qpn, false) on a full QPI setup (flush of the old connection)
 
 namespace
 {
@@ -64,6 +67,7 @@ namespace
         hls::stream<reqStateRsp>     stateTable2rxCtrl_rsp;
         hls::stream<stateTableEntry> stateTable2txIbh_rsp;
         hls::stream<stateTableEntry> stateTable2qpi_rsp;
+        hls::stream<qpStateEvent>    stateTable2evt;
 
         void tickOneCycle()
         {
@@ -75,7 +79,8 @@ namespace
                 stateTable2rxIbh_rsp,
                 stateTable2rxCtrl_rsp,
                 stateTable2txIbh_rsp,
-                stateTable2qpi_rsp
+                stateTable2qpi_rsp,
+                stateTable2evt
             );
         }
     };
@@ -461,9 +466,13 @@ namespace
          .port = RX_CTRL, .qpn = 4, .write = false, .isResponse = false, .selective = false, .entry = {}, .exp_invalid = true},
 
         // RX write with error (WriteIMM beyond max_wimm_inflight, Table 6-15): the state is written and the QP goes to ERROR,
-        // RX and CTRL reads report it invalid. A full setup moves it back to READY_SEND with the RQMSN head reset to 1
+        // RX and CTRL reads report it invalid. Only the move to ERROR is signalled (qpStateEvent): the CTRL error of 75b on the QP already in
+        // ERROR is not. A full setup moves it back to READY_SEND with the RQMSN head reset to 1
         {.name = "STATE 75 RX write error QP2", .concurrent = false,
          .port = RX_IBH, .qpn = 2, .write = true, .isResponse = false, .selective = false, .error = true,
+         .entry = {.resp_epsn = 0x000304, .resp_old_outstanding = 0x000300, .resp_bitmap = ap_uint<128>("0x4"), .resp_lastmap = ap_uint<128>("0x4"), .resp_immmap = ap_uint<128>("0x4"), .resp_prev_ar = true, .resp_max_rcv_psn = 0x000306, .resp_lowest_unsacked_psn = 0x000303, .resp_rcvd_bytes = 0x000020C0, .resp_sack_trigger_cnt = 0x000C00, .resp_rqmsn = 0x0004, .req_next_psn = 0x000D10, .req_old_unack = 0x000D04, .req_old_valid = 0x000D00, .retryCounter = 6, .req_retries = 1, .state = ERROR}, .exp_invalid = true},
+        {.name = "STATE 75b CTRL write error QP2 already in ERROR", .concurrent = false,
+         .port = RX_CTRL, .qpn = 2, .write = true, .isResponse = false, .selective = false,
          .entry = {.resp_epsn = 0x000304, .resp_old_outstanding = 0x000300, .resp_bitmap = ap_uint<128>("0x4"), .resp_lastmap = ap_uint<128>("0x4"), .resp_immmap = ap_uint<128>("0x4"), .resp_prev_ar = true, .resp_max_rcv_psn = 0x000306, .resp_lowest_unsacked_psn = 0x000303, .resp_rcvd_bytes = 0x000020C0, .resp_sack_trigger_cnt = 0x000C00, .resp_rqmsn = 0x0004, .req_next_psn = 0x000D10, .req_old_unack = 0x000D04, .req_old_valid = 0x000D00, .retryCounter = 6, .req_retries = 1, .state = ERROR}, .exp_invalid = true},
         {.name = "STATE 76 RX read QP2 in ERROR", .concurrent = false,
          .port = RX_IBH, .qpn = 2, .write = false, .isResponse = false, .selective = false,
@@ -536,6 +545,8 @@ int runStateTableTest()
 
     int failures = 0;
     size_t written = 0;
+    std::map<uint32_t, bool> inError; // state ERROR of every QP, to expect the qpStateEvent of a move to ERROR only once
+    size_t events[3] = {0, 0, 0};      // setup events, error events, error writes on a QP already in ERROR (no event)
     const size_t testCaseCount = sizeof(stateTableTestCases) / sizeof(stateTableTestCases[0]);
     for (size_t tcIndex = 0; tcIndex < testCaseCount; ++tcIndex) {
         const StateTableTestCase& tc = stateTableTestCases[tcIndex];
@@ -556,6 +567,35 @@ int runStateTableTest()
 
         tb.tickOneCycle(); // one request per call
         failures += !checkStateTable(tb, tc);
+
+        // qpStateEvent (local_req_handler, retransmitter): only on a change, in the call that serves the row
+        const bool inRange   = tc.qpn < MAX_QPS;
+        const bool setup     = tc.port == QPI && tc.write && !tc.selective && !tc.post_recv && inRange;
+        const bool errWrite  = tc.write && inRange && ((tc.port == RX_IBH && tc.error) || (tc.port == RX_CTRL && tc.entry.state == ERROR));
+        const bool expEvt    = setup || (errWrite && !inError[tc.qpn]);
+        if (errWrite && inError[tc.qpn]) ++events[2];
+        if (setup)    inError[tc.qpn] = false;
+        if (errWrite) inError[tc.qpn] = true;
+        if (tb.stateTable2evt.size() != (expEvt ? 1u : 0u)) {
+            std::cerr << "[FAIL " << tc.name << "] state events " << tb.stateTable2evt.size() << " != " << expEvt << std::endl;
+            ++failures;
+        }
+        if (expEvt && !tb.stateTable2evt.empty()) {
+            const qpStateEvent ev = tb.stateTable2evt.read();
+            if (ev.qpn != tc.qpn || ev.error != !setup) {
+                std::cerr << "[FAIL " << tc.name << "] state event (qpn " << ev.qpn << ", error " << ev.error << ") != (qpn "
+                          << tc.qpn << ", error " << !setup << ")" << std::endl;
+                ++failures;
+            }
+        }
+        while (!tb.stateTable2evt.empty()) tb.stateTable2evt.read();
+        if (expEvt) ++events[setup ? 0 : 1];
+    }
+
+    // the rows above must exercise both kinds of event, and an error write on a QP already in ERROR (no event)
+    if (events[0] == 0 || events[1] == 0 || events[2] == 0) {
+        std::cerr << "[FAIL STATE] events exercised: " << events[0] << " setup, " << events[1] << " error, " << events[2] << " error write in ERROR" << std::endl;
+        ++failures;
     }
 
     return failures;

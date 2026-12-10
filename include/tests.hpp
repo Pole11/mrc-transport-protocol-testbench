@@ -17,6 +17,7 @@ int runMergeRxPkgsTest();           // src/unit/rx/dut_merge_rx_pkgs.cpp
 int runRxExhPayloadTest();          // src/unit/rx/dut_rx_exh_payload.cpp
 int runDropOooIbhTest();            // src/unit/rx/dut_drop_ooo_ibh.cpp
 int runRxReqFsmTest();              // src/unit/rx/dut_rx_req_fsm.cpp
+int runLocalReqHandlerTest();       // src/unit/tx/dut_local_req_handler.cpp
 
 int runStateTableTest();            // src/unit/tables/dut_state_table.cpp
 int runImmTableTest();              // src/unit/tables/dut_imm_table.cpp

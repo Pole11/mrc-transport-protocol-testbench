@@ -13,7 +13,7 @@
 #include "mrc_transport_protocol/rx/rx_split_udp_meta.hpp"
 
 // this module must output the input ipUdpMeta (remote address, remote port, local port, length, tos)
-// 1. to dataOut if splitIn = False, with its rxUdpInfo (length, entropy = remote port, ecn = IP ECN is CE) on dataInfoOut
+// 1. to dataOut if splitIn = False, with its rxUdpInfo (length, entropy = remote port, ecn = IP ECN is CE, dscp = IP DSCP) on dataInfoOut
 // 2. to ctrlOut if splitIn = True
 
 namespace 
@@ -104,6 +104,7 @@ namespace
             expect("dataInfoOut.length",    i.length,        tc.exp_data_length);
             expect("dataInfoOut.entropy",   i.entropy,       tc.exp_data_their_port);
             expect("dataInfoOut.ecn",       i.ecn,           tc.exp_ecn);
+            expect("dataInfoOut.dscp",      i.dscp,          tc.tos >> 2); // DSCP 10 / 11: trimmed by a switch (7.5.3)
         }
         if (expCtrl && !tb.ctrlOut.empty()) {
             const ipUdpMeta m = tb.ctrlOut.read();
@@ -200,6 +201,8 @@ namespace
          .exp_data_their_address = ap_uint<128>("0x0A000002"), .exp_data_their_port = 0xC107, .exp_data_my_port = 0x12B7, .exp_data_length = 1108, .exp_ctrl_their_address = 0, .exp_ctrl_their_port = 0, .exp_ctrl_my_port = 0, .exp_ctrl_length = 0, .exp_ecn = true},
         {.name = "SPLIT 29 DSCP 46 ECT(1)", .their_address = ap_uint<128>("0x0A000002"), .their_port = 0xC108, .my_port = 0x12B7, .length = 1112, .tos = 0xB9, .splitIn = false,
          .exp_data_their_address = ap_uint<128>("0x0A000002"), .exp_data_their_port = 0xC108, .exp_data_my_port = 0x12B7, .exp_data_length = 1112, .exp_ctrl_their_address = 0, .exp_ctrl_their_port = 0, .exp_ctrl_my_port = 0, .exp_ctrl_length = 0, .exp_ecn = false},
+        {.name = "SPLIT 29b DSCP 10 (trimmed) ECT(0)", .their_address = ap_uint<128>("0x0A000002"), .their_port = 0xC109, .my_port = 0x12B7, .length = 1116, .tos = 0x2A, .splitIn = false,
+         .exp_data_their_address = ap_uint<128>("0x0A000002"), .exp_data_their_port = 0xC109, .exp_data_my_port = 0x12B7, .exp_data_length = 1116, .exp_ctrl_their_address = 0, .exp_ctrl_their_port = 0, .exp_ctrl_my_port = 0, .exp_ctrl_length = 0, .exp_ecn = false},
         // the control path gets the TOS unchanged, CE included (a CE marked SACK / NACK / probe is not a SACK trigger)
         {.name = "SPLIT 30 ctrl CE", .their_address = ap_uint<128>("0x0A000002"), .their_port = 0xC110, .my_port = 0x12B7, .length = 52, .tos = 0xBB, .splitIn = true,
          .exp_data_their_address = 0, .exp_data_their_port = 0, .exp_data_my_port = 0, .exp_data_length = 0, .exp_ctrl_their_address = ap_uint<128>("0x0A000002"), .exp_ctrl_their_port = 0xC110, .exp_ctrl_my_port = 0x12B7, .exp_ctrl_length = 52},

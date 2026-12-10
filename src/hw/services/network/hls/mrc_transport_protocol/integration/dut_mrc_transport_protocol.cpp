@@ -292,6 +292,61 @@ namespace
     struct WireSack { std::vector<uint8_t> p; ipUdpMeta meta; };
     std::vector<WireSack> groupSacks;
 
+    // NACK on the wire (7.5.3, Table 7-16): [BTH][NETH], 32 bytes, UDP length 12 + 20 + 4 (ICRC) unless it reports a trimmed packet.
+    // BTH.psn = nack_psn = the PSN of the write, BTH.rtx copied from it, NETH reflects its entropy and TSETH tx_timestamp (cc_type 2)
+    template <typename Fail>
+    void checkNackOnWire(const std::vector<uint8_t>& p, const ipUdpMeta& meta, const WriteTestCase& tc, Fail fail)
+    {
+        auto hex = [](uint64_t v) { std::ostringstream o; o << "0x" << std::hex << v; return o.str(); };
+        if (p.size() != 12 + NETH_SIZE / 8) { fail("NACK length " + std::to_string(p.size()) + " != 32"); return; }
+        if (meta.length != 12 + NETH_SIZE / 8 + 4) fail("NACK tx_meta length " + std::to_string(meta.length.to_uint()) + " != 36");
+        if (meta.udpLenOverride != 0)              fail("NACK UDP length override " + std::to_string(meta.udpLenOverride.to_uint()) + " on a packet that was not trimmed");
+
+        ap_uint<NETH_SIZE> raw = 0;
+        for (int b = 0; b < NETH_SIZE / 8; ++b) raw(8 * b + 7, 8 * b) = p[12 + b];
+        NackExHeader<DATA_WIDTH> h;
+        h.setRawHeader(raw);
+
+        const uint32_t local  = tc.dqp & 0xFFFF;
+        const uint32_t remote = (REMOTE_QPN + local - RSP_QP_0) & 0xFFFF;
+        const uint32_t bthDqp = (p[5] << 16) | (p[6] << 8) | p[7];
+        const uint32_t bthPsn = (p[9] << 16) | (p[10] << 8) | p[11];
+        const bool     bthA   = p[8] >> 7 & 1;
+        const bool     bthRtx = p[8] >> 5 & 1;
+        if (bthDqp != remote)                        fail("NACK BTH dqp " + hex(bthDqp) + " != remote QPN " + hex(remote));
+        if (bthPsn != tc.psn)                        fail("NACK BTH psn " + hex(bthPsn) + " != " + hex(tc.psn));
+        if (bthA)                                    fail("NACK BTH a = 1");
+        if (bthRtx != (tc.rtx != 0))                 fail("NACK BTH rtx " + std::to_string(bthRtx) + " != " + std::to_string(tc.rtx));
+        if (h.getNackReason() != tc.exp_nack)        fail("NACK reason " + hex(h.getNackReason().to_uint()) + " != " + hex(tc.exp_nack));
+        if (h.getVendorInfo() != 0)                  fail("NACK vendor_info " + hex(h.getVendorInfo().to_uint()));
+        if (h.getEntropy() != REMOTE_UDP_PORT)       fail("NACK entropy " + hex(h.getEntropy().to_uint()) + " != UDP source port");
+        if (h.getSpdcid() != remote)                 fail("NACK spdcid " + hex(h.getSpdcid().to_uint()) + " != remote (requestor) QPN " + hex(remote));
+        if (h.getDpdcid() != local)                  fail("NACK dpdcid " + hex(h.getDpdcid().to_uint()) + " != local QPN " + hex(local));
+        if (h.getNackPsn() != tc.psn)                fail("NACK nack_psn " + hex(h.getNackPsn().to_uint()) + " != " + hex(tc.psn));
+        if (h.getCcType() != MRC_CC_TYPE_TS)         fail("NACK cc_type " + hex(h.getCcType().to_uint()));
+        if (h.getCcFlags() != 0)                     fail("NACK cc_fl " + hex(h.getCcFlags().to_uint()));
+        if (h.getTxTimestamp() != (tc.ts ? tc.tx_timestamp : 0)) fail("NACK tx_timestamp " + hex(h.getTxTimestamp().to_uint()));
+    }
+
+    // completions in error of the writes flushed when a requestor QP enters ERROR: the last n of the REQ_WRITES it sent, in posted order
+    template <typename Fail>
+    void checkFlushed(MrcTransportProtocolTestBench& tb, uint32_t dqp, uint32_t n, Fail fail)
+    {
+        const uint32_t lastSent = ((dqp == REQ_QP_4 ? REQ_PSN_F : REQ_PSN) + REQ_WRITES - 1) & 0xFFFFFF;
+        uint32_t got = 0;
+        while (!tb.rx_ack_meta.empty() && got < n) {
+            const ackMeta m = tb.rx_ack_meta.read();
+            const uint32_t expPsn = (lastSent - n + 1 + got) & 0xFFFFFF;
+            ++got;
+            if (m.op_code != MRC_ACK)    fail("flushed completion opcode " + std::to_string((unsigned)m.op_code) + " != MRC_ACK");
+            if (m.qpn != (dqp & 0xFFFF)) fail("flushed completion qpn " + std::to_string(m.qpn.to_uint()) + " != " + std::to_string(dqp & 0xFFFF));
+            if (m.dst != (expPsn & 0xF)) fail("flushed completion of psn[3:0] " + std::to_string(m.dst.to_uint()) + ", expected psn " + std::to_string(expPsn));
+            if (m.lst != 1)              fail("flushed completion lst is 0, every posted write has lst = 1");
+            if (m.err != 1)              fail("flushed completion without err");
+        }
+        if (got != n) fail("expected " + std::to_string(n) + " completion(s) in error, got " + std::to_string(got));
+    }
+
     bool checkWriteProcessed(MrcTransportProtocolTestBench& tb, const WriteTestCase& tc)
     {
         bool returnValue = true;
@@ -301,7 +356,7 @@ namespace
 
         // populate memory commands: an accepted row owns exactly one, a rejected row owns none
         std::vector<memCmd> memoryCommands;
-        const size_t maxCmds = tc.exp_accepted ? 1 : 0;
+        const size_t maxCmds = (tc.exp_accepted && !tc.payload.empty()) ? 1 : 0;
         while (!tb.mem_write_cmd.empty() && memoryCommands.size() < maxCmds)
             memoryCommands.push_back(tb.mem_write_cmd.read());
 
@@ -309,7 +364,7 @@ namespace
         std::vector<uint8_t> memBytes;
         bool isLastData = false,
             memLastNotFinal = false;
-        while (tc.exp_accepted && !tb.mem_write_data.empty()) {
+        while (maxCmds == 1 && !tb.mem_write_data.empty()) {
             net_axis<DATA_WIDTH> word = tb.mem_write_data.read();
 
             if (isLastData) memLastNotFinal = true;      // data after last word, it should be empty!
@@ -321,24 +376,27 @@ namespace
             if (word.last == 1) break; // rest belongs to the next packet
         }
 
-        // tx packets: a row expecting an ACK owns everything up to and including that ACK (e.g. SACKs before it)
+        // tx packets: a row expecting an ACK (or a NACK) owns everything up to and including that ACK (NACK), e.g. SACKs before it
+        const unsigned claim = tc.exp_ack ? MRC_ACK : tc.exp_nack ? MRC_NACK : 0;
         std::vector<std::vector<uint8_t>> txPkts;
+        std::vector<ipUdpMeta> txMetas;
         std::vector<uint8_t> cur;
-        while (tc.exp_ack && !tb.tx_data.empty()) {
+        while (claim && !tb.tx_data.empty()) {
             net_axis<DATA_WIDTH> word = tb.tx_data.read();
             for (size_t bit = 0; bit < DATA_WIDTH / 8; ++bit)
                 if (word.keep[bit]) cur.push_back(static_cast<uint8_t>(word.data(bit * 8 + 7, bit * 8).to_uint()));
             if (word.last) {
-                const bool isAck = !cur.empty() && cur[0] == MRC_ACK;
+                const bool claimed = !cur.empty() && cur[0] == claim;
                 txPkts.push_back(cur);
                 cur.clear();
-                if (isAck) break;
+                if (claimed) break;
             }
         }
 
         // keep tx_meta aligned with tx_data: one meta per packet consumed
         for (size_t i = 0; i < txPkts.size() && !tb.tx_meta.empty(); ++i) {
             const ipUdpMeta m = tb.tx_meta.read();
+            txMetas.push_back(m);
             if (m.tos != TOS_CONTROL) fail("tx opcode " + hexTos(txPkts[i].empty() ? 0 : txPkts[i][0]) + ": TOS " + hexTos(m.tos) + " != control " + hexTos(TOS_CONTROL));
             if (!txPkts[i].empty() && txPkts[i][0] == MRC_SACK) groupSacks.push_back({txPkts[i], m});
         }
@@ -347,9 +405,9 @@ namespace
             // memory command
             // lst = 1 only on the packet that completes WriteIMMs
             const bool isLast = !tc.exp_imm.empty();
-            if (memoryCommands.size() != 1) {
-                fail("expected exactly 1 memCmd, got " + std::to_string(memoryCommands.size()));
-            } else {
+            if (memoryCommands.size() != maxCmds) {
+                fail("expected exactly " + std::to_string(maxCmds) + " memCmd, got " + std::to_string(memoryCommands.size()));
+            } else if (maxCmds == 1) {
                 const memCmd& c = memoryCommands[0];
                 if (c.op_code != tc.opcode)                    fail("memCmd opcode " + std::to_string((unsigned)c.op_code) + " != " + std::to_string(tc.opcode));
                 if (c.qpn != (tc.dqp & 0xFFFF))                fail("memCmd qpn " + std::to_string(c.qpn.to_uint()) + " != " + std::to_string(tc.dqp & 0xFFFF));
@@ -385,8 +443,8 @@ namespace
             if (m.last != (k + 1 == tc.exp_imm.size())) fail("completion " + std::to_string(k) + " last=" + std::to_string(m.last.to_uint()));
         }
 
-        // ACK on the network TX side (checked for accepted and rejected rows, e.g. re-ACKed duplicates)
-        size_t acks = 0;
+        // ACK / NACK on the network TX side (checked for accepted and rejected rows, e.g. re-ACKed duplicates)
+        size_t acks = 0, nacks = 0;
         for (size_t i = 0; i < txPkts.size(); ++i) {
             const std::vector<uint8_t>& p = txPkts[i];
             if (p.size() < 12) { fail("short tx packet"); continue; }
@@ -400,11 +458,15 @@ namespace
                     const uint8_t expSyndrome = tc.exp_syndrome ? tc.exp_syndrome : 0x1f;
                     if (p[12] != expSyndrome) fail("ACK syndrome 0x" + [&]{ std::ostringstream s; s << std::hex << (unsigned)p[12] << " != 0x" << (unsigned)expSyndrome; return s.str(); }());                    if (msn != tc.exp_ack_msn)  fail("ACK msn " + std::to_string(msn) + " != " + std::to_string(tc.exp_ack_msn));
                 } else fail("ACK is not 16 bytes");
+            } else if (p[0] == MRC_NACK) {
+                ++nacks;
+                checkNackOnWire(p, i < txMetas.size() ? txMetas[i] : ipUdpMeta(), tc, fail);
             } else if (p[0] != MRC_SACK) {
                 fail("unexpected tx opcode " + std::to_string(p[0]));   // a SACK (0xDC) is allowed in MRC
             }
         }
         if (acks != (tc.exp_ack ? 1u : 0u)) fail("expected " + std::to_string(tc.exp_ack ? 1 : 0) + " ACK(s), got " + std::to_string(acks));
+        if (nacks != (tc.exp_nack ? 1u : 0u)) fail("expected " + std::to_string(tc.exp_nack ? 1 : 0) + " NACK(s), got " + std::to_string(nacks));
 
         return returnValue;
     }
@@ -428,8 +490,10 @@ namespace
             if (m.qpn != (tc.dqp & 0xFFFF)) fail("completion qpn " + std::to_string(m.qpn.to_uint()) + " != " + std::to_string(tc.dqp & 0xFFFF));
             if (m.dst != (expPsn & 0xF))    fail("completion of psn[3:0] " + std::to_string(m.dst.to_uint()) + ", expected psn " + std::to_string(expPsn));
             if (m.lst != 1)                 fail("completion lst is 0, every posted write has lst = 1");
+            if (m.err != 0)                 fail("completion in error, expected a successful one");
         }
         if (completions != tc.exp_completions) fail("expected " + std::to_string(tc.exp_completions) + " completion(s), got " + std::to_string(completions));
+        checkFlushed(tb, tc.dqp, tc.exp_flushed, fail);
 
         return returnValue;
     }
@@ -449,8 +513,11 @@ namespace
             returnValue = false;
         };
 
+        // a NACK that moves the QP to ERROR owns the completions in error of its outstanding writes
+        checkFlushed(tb, tc.dqp, tc.exp_flushed, fail);
+
         // the row owns exactly one tx packet if it expects a retransmission, nothing otherwise
-        if (!tc.exp_retransmit) return true;
+        if (!tc.exp_retransmit) return returnValue;
 
         std::vector<uint8_t> p;
         while (!tb.tx_data.empty()) {
@@ -775,6 +842,57 @@ int runMrcTransportProtocolTest()
             
             group.clear();
         }
+    }
+
+    // Local Memory Protection Error (Table 6-11): local source buffer [LMR_BASE, LMR_BASE + LMR_LEN) registered on RSP_QP_3 through
+    // qp_interface (QPI_LMR_SET_REGION). RSP_QP_3 has sent nothing so far: no retransmission can mix in. A Write from inside the buffer
+    // goes out, one that crosses its end is neither read nor sent (the QP goes to ERROR, checked in the rx_req_fsm unit test).
+    // Both complete in error: the rejected one at once (local_req_handler), the one already sent when the QP enters ERROR (retransmitter
+    // flush). A work request posted afterwards is not sent either, it completes in error at once ("flushed in error", 10.7.2)
+    {
+        const uint64_t LMR_BASE = 0x300000, LMR_LEN = 0x1000;
+        auto countData = [&]() {
+            size_t n = 0;
+            while (!tb.tx_meta.empty()) if (tb.tx_meta.read().tos == TOS_DATA) ++n;
+            while (!tb.tx_data.empty()) tb.tx_data.read();
+            return n;
+        };
+        countData();
+        while (!tb.rx_ack_meta.empty()) tb.rx_ack_meta.read();
+        // completions in error of RSP_QP_3 on rx_ack_meta: exactly n, nothing else
+        auto expectErrCpl = [&](const char* name, size_t n) {
+            size_t got = 0;
+            while (!tb.rx_ack_meta.empty()) {
+                const ackMeta m = tb.rx_ack_meta.read();
+                ++got;
+                if (m.qpn != RSP_QP_3 || m.err != 1 || m.op_code != MRC_ACK || m.lst != 1) {
+                    std::cerr << "[FAIL " << name << "] completion qpn " << m.qpn << " err " << m.err << " opcode " << (unsigned) m.op_code
+                              << " lst " << m.lst << ", expected qpn " << RSP_QP_3 << " in error" << std::endl;
+                    ++failures;
+                }
+            }
+            if (got != n) { std::cerr << "[FAIL " << name << "] " << got << " completion(s) in error, expected " << n << std::endl; ++failures; }
+        };
+        tb.qp_interface.write(qpContext(READY_RECV, RSP_QP_3, (LMR_BASE >> 24) & 0xFFFFFF, LMR_BASE & 0xFFFFFF, LMR_LEN, QPI_LMR_SET_REGION));
+        for (int i = 0; i < 20; ++i) tb.tickOneCycle();
+
+        tb.sq_meta.write(txMeta(MRC_RDMA_WRITE_ONLY, RSP_QP_3, 1, 1, 0, LMR_BASE + LMR_LEN - 64, 0xA00000, 64, 0));
+        for (int i = 0; i < 300; ++i) tb.tickOneCycle();
+        const size_t inside = countData();
+        if (inside != 1) { std::cerr << "[FAIL LMR inside] " << inside << " data packet(s), expected 1" << std::endl; ++failures; }
+        expectErrCpl("LMR inside", 0); // outstanding, not acknowledged: no completion yet
+
+        tb.sq_meta.write(txMeta(MRC_RDMA_WRITE_ONLY, RSP_QP_3, 1, 1, 0, LMR_BASE + LMR_LEN - 32, 0xA00000, 64, 0));
+        for (int i = 0; i < 300; ++i) tb.tickOneCycle();
+        const size_t outside = countData();
+        if (outside != 0) { std::cerr << "[FAIL LMR crosses the end] " << outside << " data packet(s), expected 0" << std::endl; ++failures; }
+        expectErrCpl("LMR crosses the end", 2); // itself, and the outstanding one flushed
+
+        tb.sq_meta.write(txMeta(MRC_RDMA_WRITE_ONLY, RSP_QP_3, 1, 1, 0, LMR_BASE, 0xA00000, 64, 0));
+        for (int i = 0; i < 300; ++i) tb.tickOneCycle();
+        const size_t inError = countData();
+        if (inError != 0) { std::cerr << "[FAIL LMR QP in ERROR] " << inError << " data packet(s), expected 0" << std::endl; ++failures; }
+        expectErrCpl("LMR QP in ERROR", 1);
     }
 
     return failures;
