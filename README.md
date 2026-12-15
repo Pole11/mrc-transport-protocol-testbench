@@ -22,3 +22,10 @@
 1. in `Makefile` set `COYOTE` to your Coyote directory (or pass it: `make run COYOTE=...`)
 2. `make run` to run all the HLS tests
 3. `make hdl LYNX_PKG=<build_dir>/<project>_shell/hdl/lynx_pkg.sv` to run the HDL tests with xsim (`lynx_pkg.sv` is written by `make project` in a Coyote build with RDMA)
+
+If `make cosim` gives you problem with linking:
+
+```bash
+cd /tools/Xilinx/Vivado/2022.1/tps/lnx64/binutils-2.37/bin
+sudo mv ld ld.orig && sudo ln -s /usr/bin/ld ld
+```

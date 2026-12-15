@@ -32,12 +32,18 @@ namespace
     #define RSP_QP_1 0x09   // write 2
     #define RSP_QP_2 0x0A   // write 3
     #define RSP_QP_3 0x10   // write with immediate, LAST corner cases, zero length (fresh QP)
+    #define RSP_QP_4 0x11   // concurrency: QP P
+    #define RSP_QP_5 0x12   // concurrency: QP Q
+    #define RSP_QP_6 0x13   // concurrency: QP R
+    #define FIRST_RX_PSN_C 0x400000 // same first rx psn on P, Q and R: the state must be looked up by QP, never by PSN
     // local QPs acting as requestor (send ACK/SACK/NACK)
     #define REQ_QP_0 0x0B   // ACK/SACK/NACK
     #define REQ_QP_1 0x0C   // NACK retry limit (qp should go to error state)
     #define REQ_QP_2 0x0D   // AETH NAK (qp should go to error state)
     #define REQ_QP_3 0x0E   // NACK UNEXP_EVENT (qp should go to error state)
     #define REQ_QP_4 0x0F   // 24-bit PSN wrap
+    #define REQ_QP_5 0x14   // concurrency: QP G
+    #define REQ_QP_6 0x15   // concurrency: QP H
 
     #define REQ_PSN 0x000200   // first PSN sent by RSP_QP_2..D
     #define REQ_PSN_F 0xFFFFFE // first PSN sent by REQ_QP_3
@@ -441,6 +447,33 @@ namespace
                  .exp_retransmit = false, .after_cycles = BACK_TO_BACK}),
         ACK_TC ({.name = "MRC ACK C10", .opcode = MRC_ACK, .p_key = 0xFFFF, .dqp = REQ_QP_1, .a = 0, .R = 0, .rtx = 0, .ts = 0, .psn = REQ_PSN+5,
                  .syndrome = 0x1F, .msn = 0, .exp_completions = 0, .after_cycles = BACK_TO_BACK}),
+
+        // QP G and QP H, interleaved back to back. ACKs complete only the writes of their own QP, a SACK moves only the unack_psn of its QP:
+        // the same nack_psn (+3) is retransmitted on H and not on G (SACKed there). Three retransmissions of two QPs in flight together
+        // come out in NACK order (H02, G04, H03)
+        ACK_TC ({.name = "CONC ACK G01", .opcode = MRC_ACK, .p_key = 0xFFFF, .dqp = REQ_QP_5, .a = 0, .R = 0, .rtx = 0, .ts = 0, .psn = REQ_PSN+1,
+                 .syndrome = 0x1F, .msn = 0, .exp_completions = 2, .after_cycles = BACK_TO_BACK}),
+        ACK_TC ({.name = "CONC ACK H01", .opcode = MRC_ACK, .p_key = 0xFFFF, .dqp = REQ_QP_6, .a = 0, .R = 0, .rtx = 0, .ts = 0, .psn = REQ_PSN+0,
+                 .syndrome = 0x1F, .msn = 0, .exp_completions = 1, .after_cycles = BACK_TO_BACK}),
+        SACK_TC({.name = "CONC SACK G02", .opcode = MRC_SACK, .p_key = 0xFFFF, .dqp = REQ_QP_5, .a = 0, .R = 0, .rtx = 0, .ts = 0, .psn = REQ_PSN+3,
+                 .m = SACK_M_NONE, .pr = 0, .ack_psn_offset = 0, .entropy = 0x1111, .spdcid = REQ_QP_5, .dpdcid = REMOTE_QPN+REQ_QP_5-RSP_QP_0, .cack_psn = REQ_PSN+3, .cc_type = MRC_CC_TYPE_DEFAULT, .cc_fl = 0, .mpr = 0, .sack_offset = 0, .sack_bitmap = 0,
+                 .tx_timestamp = 0, .ooo_count = 0, .r_c = 0, .rcv_cwnd_pen = 0, .rcvd_bytes = 0, .after_cycles = BACK_TO_BACK}),
+        NACK_TC({.name = "CONC NACK H02", .opcode = MRC_NACK, .p_key = 0xFFFF, .dqp = REQ_QP_6, .a = 0, .R = 0, .rtx = 0, .ts = 0, .psn = REQ_PSN+3,
+                 .nack_reason = NACK_TRIMMED, .vendor_info = 0, .entropy = 0x2222, .spdcid = REQ_QP_6, .dpdcid = REMOTE_QPN+REQ_QP_6-RSP_QP_0, .nack_psn = REQ_PSN+3, .cc_type = 0x2, .cc_fl = 0, .tx_timestamp = 0x0000,
+                 .exp_retransmit = true, .after_cycles = BACK_TO_BACK}),
+        NACK_TC({.name = "CONC NACK G03", .opcode = MRC_NACK, .p_key = 0xFFFF, .dqp = REQ_QP_5, .a = 0, .R = 0, .rtx = 0, .ts = 0, .psn = REQ_PSN+3,
+                 .nack_reason = NACK_TRIMMED, .vendor_info = 0, .entropy = 0x1111, .spdcid = REQ_QP_5, .dpdcid = REMOTE_QPN+REQ_QP_5-RSP_QP_0, .nack_psn = REQ_PSN+3, .cc_type = 0x2, .cc_fl = 0, .tx_timestamp = 0x0000,
+                 .exp_retransmit = false, .after_cycles = BACK_TO_BACK}),   // SACKed by G02
+        NACK_TC({.name = "CONC NACK G04", .opcode = MRC_NACK, .p_key = 0xFFFF, .dqp = REQ_QP_5, .a = 0, .R = 0, .rtx = 0, .ts = 0, .psn = REQ_PSN+4,
+                 .nack_reason = NACK_NO_BITMAP, .vendor_info = 0, .entropy = 0x1111, .spdcid = REQ_QP_5, .dpdcid = REMOTE_QPN+REQ_QP_5-RSP_QP_0, .nack_psn = REQ_PSN+4, .cc_type = 0x2, .cc_fl = 0, .tx_timestamp = 0x0000,
+                 .exp_retransmit = true, .after_cycles = BACK_TO_BACK}),
+        NACK_TC({.name = "CONC NACK H03", .opcode = MRC_NACK, .p_key = 0xFFFF, .dqp = REQ_QP_6, .a = 0, .R = 0, .rtx = 0, .ts = 0, .psn = REQ_PSN+1,
+                 .nack_reason = NACK_NO_PKT_BUFFER, .vendor_info = 0, .entropy = 0x2222, .spdcid = REQ_QP_6, .dpdcid = REMOTE_QPN+REQ_QP_6-RSP_QP_0, .nack_psn = REQ_PSN+1, .cc_type = 0x2, .cc_fl = 0, .tx_timestamp = 0x0000,
+                 .exp_retransmit = true, .after_cycles = RETRANSMIT}),
+        ACK_TC ({.name = "CONC ACK G05", .opcode = MRC_ACK, .p_key = 0xFFFF, .dqp = REQ_QP_5, .a = 0, .R = 0, .rtx = 0, .ts = 0, .psn = REQ_PSN+5,
+                 .syndrome = 0x1F, .msn = 0, .exp_completions = 4, .after_cycles = BACK_TO_BACK}),   // +2..+5
+        ACK_TC ({.name = "CONC ACK H04", .opcode = MRC_ACK, .p_key = 0xFFFF, .dqp = REQ_QP_6, .a = 0, .R = 0, .rtx = 0, .ts = 0, .psn = REQ_PSN+5,
+                 .syndrome = 0x1F, .msn = 0, .exp_completions = 5, .after_cycles = BACK_TO_BACK}),   // +1..+5
 
         // everything left is acknowledged: the timers of QP B and QP F stop
         ACK_TC ({.name = "MRC ACK B13", .opcode = MRC_ACK, .p_key = 0xFFFF, .dqp = REQ_QP_0, .a = 0, .R = 0, .rtx = 0, .ts = 0, .psn = REQ_PSN+5,
@@ -928,6 +961,25 @@ namespace
         WRITE_TC({.name = "MRC_RDMA_WRITE_ONLY 31d", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = REQ_QP_0, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = 2,
                   .rqmsn = 0, .msn = 2, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xB9000, .r_key = RKEY, .dmalen = 64, .immDt = 0, .payload = buildWritePayload(64,0xA9),
                   .exp_accepted = false, .exp_ack = false, .exp_cack_psn = 0, .exp_ack_msn = 0, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = DRAIN}),
+        // zero-length packets that complete WriteIMMs (legal for ONLY, Table 6-14 length rule 3a): no memCmd, so their completions carry nodata = 1 and the
+        // shell releases them without a write completion. 31e is a zero-length ONLY_IMM, 31h a zero-length ONLY that closes
+        // the hole in front of the WriteIMM 31g (written ahead, its completion waits for 31h). 31f and 31i check that the
+        // data path still works and that a completion with data carries nodata = 0 again
+        WRITE_TC({.name = "ZERO-LEN ONLY_IMM 31e", .opcode = MRC_RDMA_WRITE_ONLY_IMM, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x180,
+                  .rqmsn = 1, .msn = 0, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xA3000, .r_key = RKEY, .dmalen = 0, .immDt = 0xE0000001, .payload = buildWritePayload(0,0x00),
+                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x180, .exp_ack_msn = 1, .exp_syndrome = 0x00, .exp_imm = {0xE0000001}, .reconnect = true, .after_cycles = BACK_TO_BACK}),
+        WRITE_TC({.name = "MRC_RDMA_WRITE_ONLY 31f", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x181,
+                  .rqmsn = 0, .msn = 1, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xA3100, .r_key = RKEY, .dmalen = 64, .immDt = 0x00000000, .payload = buildWritePayload(64,0xA4),
+                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x181, .exp_ack_msn = 2, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = BACK_TO_BACK}),
+        WRITE_TC({.name = "MRC_RDMA_WRITE_ONLY_IMM 31g", .opcode = MRC_RDMA_WRITE_ONLY_IMM, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x183,
+                  .rqmsn = 2, .msn = 3, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xA3200, .r_key = RKEY, .dmalen = 64, .immDt = 0xE0000002, .payload = buildWritePayload(64,0xA5),
+                  .exp_accepted = true, .exp_ack = false, .exp_cack_psn = 0, .exp_ack_msn = 0, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = BACK_TO_BACK}),
+        WRITE_TC({.name = "ZERO-LEN ONLY 31h", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x182,
+                  .rqmsn = 0, .msn = 2, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xA3300, .r_key = RKEY, .dmalen = 0, .immDt = 0x00000000, .payload = buildWritePayload(0,0x00),
+                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x183, .exp_ack_msn = 4, .exp_syndrome = 0x00, .exp_imm = {0xE0000002}, .after_cycles = BACK_TO_BACK}),
+        WRITE_TC({.name = "MRC_RDMA_WRITE_ONLY_IMM 31i", .opcode = MRC_RDMA_WRITE_ONLY_IMM, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x184,
+                  .rqmsn = 3, .msn = 4, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xA3400, .r_key = RKEY, .dmalen = 64, .immDt = 0xE0000003, .payload = buildWritePayload(64,0xA6),
+                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x184, .exp_ack_msn = 5, .exp_syndrome = 0x00, .exp_imm = {0xE0000003}, .after_cycles = DRAIN}),
         // receive WQEs: RSP_QP_3 set up again with 2 receives, every WriteIMM completion consumes one. 32a uses one, a plain
         // Write (32b) none. 32d closes the hole in front of 32c and would complete 2 WriteIMMs with 1 receive left: NAK Remote
         // Operational Error (0x63) with the PSN of 32c, the first WriteIMM left without a receive, not written, no ImmDt released,
@@ -1101,6 +1153,78 @@ namespace
         WRITE_TC({.name = "MR cleared by setup 36e", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_3, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_3+0x620,
                   .rqmsn = 0, .msn = 0, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0x300000, .r_key = RKEY, .dmalen = 64, .immDt = 0, .payload = buildWritePayload(64,0x15),
                   .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_3+0x620, .exp_ack_msn = 1, .exp_syndrome = 0x00, .exp_imm = {}, .reconnect = true, .after_cycles = DRAIN}),
-        // RESPONDER SIDE
+
+        // CONCURRENCY. QP P, Q and R (fresh, same epsn FIRST_RX_PSN_C), packets of the three QPs interleaved back to back.
+        // Every QP keeps its own epsn, MSN, RQMSN and ImmDt queue: a multi-packet message on R is not broken by the packets of
+        // P and Q in between, and every memory command, payload, ACK and ImmDt comes out in arrival order with its own QP
+        WRITE_TC({.name = "CONC P ONLY X1a", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_4, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_C+0,
+                  .rqmsn = 0, .msn = 0, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xE0000, .r_key = RKEY, .dmalen = 256, .immDt = 0, .payload = buildWritePayload(256,0x51),
+                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_C+0, .exp_ack_msn = 1, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = BACK_TO_BACK}),
+        WRITE_TC({.name = "CONC Q ONLY X1b", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_5, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_C+0,
+                  .rqmsn = 0, .msn = 0, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xE1000, .r_key = RKEY, .dmalen = 1000, .immDt = 0, .payload = buildWritePayload(1000,0x52),
+                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_C+0, .exp_ack_msn = 1, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = BACK_TO_BACK}),
+        WRITE_TC({.name = "CONC R FIRST X1c", .opcode = MRC_RDMA_WRITE_FIRST, .p_key = 0xFFFF, .dqp = RSP_QP_6, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_C+0,
+                  .rqmsn = 0, .msn = 0, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xE2000, .r_key = RKEY, .dmalen = 2*PMTU+64, .immDt = 0, .payload = buildWritePayload(PMTU,0x53),
+                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_C+0, .exp_ack_msn = 0, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = BACK_TO_BACK}),
+        WRITE_TC({.name = "CONC P ONLY X1d", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_4, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_C+1,
+                  .rqmsn = 0, .msn = 1, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xE0100, .r_key = RKEY, .dmalen = 64, .immDt = 0, .payload = buildWritePayload(64,0x54),
+                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_C+1, .exp_ack_msn = 2, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = BACK_TO_BACK}),
+        WRITE_TC({.name = "CONC R MIDDLE X1e", .opcode = MRC_RDMA_WRITE_MIDDLE, .p_key = 0xFFFF, .dqp = RSP_QP_6, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_C+1,
+                  .rqmsn = 0, .msn = 0, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xE2000+PMTU, .r_key = RKEY, .dmalen = 2*PMTU+64, .immDt = 0, .payload = buildWritePayload(PMTU,0x55),
+                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_C+1, .exp_ack_msn = 0, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = BACK_TO_BACK}),
+        WRITE_TC({.name = "CONC Q ONLY_IMM X1f", .opcode = MRC_RDMA_WRITE_ONLY_IMM, .p_key = 0xFFFF, .dqp = RSP_QP_5, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_C+1,
+                  .rqmsn = 1, .msn = 1, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xE1400, .r_key = RKEY, .dmalen = 300, .immDt = 0x0000A001, .payload = buildWritePayload(300,0x56),
+                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_C+1, .exp_ack_msn = 2, .exp_syndrome = 0x00, .exp_imm = {0x0000A001}, .after_cycles = BACK_TO_BACK}),
+        WRITE_TC({.name = "CONC R LAST X1g", .opcode = MRC_RDMA_WRITE_LAST, .p_key = 0xFFFF, .dqp = RSP_QP_6, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_C+2,
+                  .rqmsn = 0, .msn = 0, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xE2000+2*PMTU, .r_key = RKEY, .dmalen = 2*PMTU+64, .immDt = 0, .payload = buildWritePayload(64,0x57),
+                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_C+2, .exp_ack_msn = 1, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = BACK_TO_BACK}),
+        WRITE_TC({.name = "CONC P ONLY_IMM X1h", .opcode = MRC_RDMA_WRITE_ONLY_IMM, .p_key = 0xFFFF, .dqp = RSP_QP_4, .a = 1, .R = 0, .rtx = 0, .ts = 1, .psn = FIRST_RX_PSN_C+2,
+                  .rqmsn = 1, .msn = 2, .tx_timestamp = 0x4321, .tsr = 0, .ftype = 1, .va = 0xE0200, .r_key = RKEY, .dmalen = 45, .immDt = 0x0000B001, .payload = buildWritePayload(45,0x58),
+                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_C+2, .exp_ack_msn = 3, .exp_syndrome = 0x00, .exp_imm = {0x0000B001}, .after_cycles = DRAIN}),
+
+        // a hole on one QP stalls only that QP. epsn: P +3, Q +2, R +3. The same PSN (+2) is new on Q and a duplicate on R; P and Q hold a
+        // packet ahead of a hole (no Transport ACK) while the others are ACKed at once; a probe on Q in the middle is answered with its SACK.
+        // X2f closes the hole of P (a = 1) and X2g the one of Q (a = 0, the pending ACK request of X2d is answered): cack jumps to +4 on both
+        WRITE_TC({.name = "CONC P ahead of hole X2a", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_4, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_C+4,
+                  .rqmsn = 0, .msn = 4, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xE0300, .r_key = RKEY, .dmalen = 64, .immDt = 0, .payload = buildWritePayload(64,0x61),
+                  .exp_accepted = true, .exp_ack = false, .exp_cack_psn = 0, .exp_ack_msn = 0, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = BACK_TO_BACK}),
+        PROBE_TC({.name = "CONC Q PROBE X2a+", .opcode = MRC_PROBE_REQ, .p_key = 0xFFFF, .dqp = RSP_QP_5, .a = 0, .R = 0, .rtx = 0, .ts = 0, .psn = 0,
+                  .vendor_info = 0, .probe_id = 0x5001, .spdcid = RSP_QP_5, .dpdcid = REMOTE_QPN+RSP_QP_5-RSP_QP_0, .tx_timestamp = 0x5678, .tsr = 0, .ftype = MRC_FTYPE_TS, .after_cycles = BACK_TO_BACK}),
+        WRITE_TC({.name = "CONC Q in order X2b", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_5, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_C+2,
+                  .rqmsn = 0, .msn = 2, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xE1800, .r_key = RKEY, .dmalen = 128, .immDt = 0, .payload = buildWritePayload(128,0x62),
+                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_C+2, .exp_ack_msn = 3, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = BACK_TO_BACK}),
+        WRITE_TC({.name = "CONC R duplicate X2c", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_6, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_C+2,
+                  .rqmsn = 0, .msn = 0, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xE5000, .r_key = RKEY, .dmalen = 128, .immDt = 0, .payload = buildWritePayload(128,0xEE),
+                  .exp_accepted = false, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_C+2, .exp_ack_msn = 1, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = BACK_TO_BACK}),
+        WRITE_TC({.name = "CONC Q ahead of hole X2d", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_5, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_C+4,
+                  .rqmsn = 0, .msn = 4, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xE1900, .r_key = RKEY, .dmalen = 64, .immDt = 0, .payload = buildWritePayload(64,0x63),
+                  .exp_accepted = true, .exp_ack = false, .exp_cack_psn = 0, .exp_ack_msn = 0, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = BACK_TO_BACK}),
+        WRITE_TC({.name = "CONC R in order X2e", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_6, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_C+3,
+                  .rqmsn = 0, .msn = 1, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xE3000, .r_key = RKEY, .dmalen = 200, .immDt = 0, .payload = buildWritePayload(200,0x64),
+                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_C+3, .exp_ack_msn = 2, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = BACK_TO_BACK}),
+        WRITE_TC({.name = "CONC P closes hole X2f", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_4, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_C+3,
+                  .rqmsn = 0, .msn = 3, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xE0400, .r_key = RKEY, .dmalen = 64, .immDt = 0, .payload = buildWritePayload(64,0x65),
+                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_C+4, .exp_ack_msn = 5, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = BACK_TO_BACK}),
+        WRITE_TC({.name = "CONC Q closes hole X2g", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_5, .a = 0, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_C+3,
+                  .rqmsn = 0, .msn = 3, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xE1A00, .r_key = RKEY, .dmalen = 64, .immDt = 0, .payload = buildWritePayload(64,0x66),
+                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_C+4, .exp_ack_msn = 5, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = DRAIN}),
+
+        // an error on one QP does not touch the others. R receives an unsupported opcode with a new PSN: NAK Invalid Request (0x61), R to
+        // ERROR, its next Write (X3d, right behind) is dropped. P and Q go on in between, P completes a WriteIMM with its own RQMSN 2
+        WRITE_TC({.name = "CONC P ONLY X3a", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_4, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_C+5,
+                  .rqmsn = 0, .msn = 5, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xE0500, .r_key = RKEY, .dmalen = 512, .immDt = 0, .payload = buildWritePayload(512,0x71),
+                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_C+5, .exp_ack_msn = 6, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = BACK_TO_BACK}),
+        WRITE_TC({.name = "CONC R UNSUPPORTED 0xC4 X3b", .opcode = 0xC4, .p_key = 0xFFFF, .dqp = RSP_QP_6, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_C+4,
+                  .rqmsn = 0, .msn = 2, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xE3100, .r_key = RKEY, .dmalen = 64, .immDt = 0, .payload = buildWritePayload(64,0x72),
+                  .exp_accepted = false, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_C+4, .exp_ack_msn = 2, .exp_syndrome = 0x61, .exp_imm = {}, .exp_sacks = 0, .after_cycles = BACK_TO_BACK}),
+        WRITE_TC({.name = "CONC Q ONLY X3c", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_5, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_C+5,
+                  .rqmsn = 0, .msn = 5, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xE1B00, .r_key = RKEY, .dmalen = 64, .immDt = 0, .payload = buildWritePayload(64,0x73),
+                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_C+5, .exp_ack_msn = 6, .exp_syndrome = 0x00, .exp_imm = {}, .after_cycles = BACK_TO_BACK}),
+        WRITE_TC({.name = "CONC R IN ERROR X3d", .opcode = MRC_RDMA_WRITE_ONLY, .p_key = 0xFFFF, .dqp = RSP_QP_6, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_C+4,
+                  .rqmsn = 0, .msn = 2, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xE3200, .r_key = RKEY, .dmalen = 64, .immDt = 0, .payload = buildWritePayload(64,0x74),
+                  .exp_accepted = false, .exp_ack = false, .exp_cack_psn = 0, .exp_ack_msn = 0, .exp_syndrome = 0x00, .exp_imm = {}, .exp_sacks = 0, .after_cycles = BACK_TO_BACK}),
+        WRITE_TC({.name = "CONC P ONLY_IMM X3e", .opcode = MRC_RDMA_WRITE_ONLY_IMM, .p_key = 0xFFFF, .dqp = RSP_QP_4, .a = 1, .R = 0, .rtx = 0, .ts = 0, .psn = FIRST_RX_PSN_C+6,
+                  .rqmsn = 2, .msn = 6, .tx_timestamp = 0, .tsr = 0, .ftype = 0, .va = 0xE0800, .r_key = RKEY, .dmalen = 100, .immDt = 0x0000B002, .payload = buildWritePayload(100,0x75),
+                  .exp_accepted = true, .exp_ack = true, .exp_cack_psn = FIRST_RX_PSN_C+6, .exp_ack_msn = 7, .exp_syndrome = 0x00, .exp_imm = {0x0000B002}, .after_cycles = DRAIN}),
     };
 }

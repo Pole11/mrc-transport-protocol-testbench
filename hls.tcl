@@ -62,7 +62,8 @@ if {$STEP == "cosim"} {
     create_clock -period 4 -name default
     csynth_design
     # -trace_level port is lighter; drop -wave_debug on headless machines
-   cosim_design -trace_level all -wave_debug -tool xsim -random_stall -enable_dataflow_profiling
+   #cosim_design -trace_level all -wave_debug -tool xsim -random_stall -enable_dataflow_profiling
+   cosim_design -tool xsim -random_stall
 }
 
 exit

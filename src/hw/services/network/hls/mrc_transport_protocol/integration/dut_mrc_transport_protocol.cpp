@@ -6,6 +6,7 @@
 #include <vector>
 #include <fstream>
 #include <iomanip>
+#include <map>
 
 #include "rocev2_config.hpp"
 #include "util.hpp"
@@ -30,6 +31,8 @@ namespace
         hls::stream<txMeta> sq_meta;
         hls::stream<ackMeta> rx_ack_meta;
         hls::stream<immMeta> rx_imm_meta;
+        hls::stream<qpStateEvent> qp_state;
+        std::map<uint16_t, bool> hostQpError; // what the host knows from qp_state: QPN -> in ERROR
         hls::stream<memCmd> mem_write_cmd;
         hls::stream<memCmd> mem_read_cmd;
         hls::stream<net_axis<DATA_WIDTH> > mem_write_data;
@@ -70,6 +73,7 @@ namespace
             sq_meta,
             rx_ack_meta,
             rx_imm_meta,
+            qp_state,
             mem_write_cmd, mem_read_cmd,
             mem_write_data, mem_read_data,
             qp_interface, qp_connection_interface,
@@ -441,6 +445,8 @@ namespace
             if (m.qpn != (tc.dqp & 0xFFFF))           fail("completion qpn " + std::to_string(m.qpn.to_uint()) + " != " + std::to_string(tc.dqp & 0xFFFF));
             if (m.imm != imm)                         fail("completion ImmDt 0x" + [&]{ std::ostringstream s; s << std::hex << m.imm.to_uint() << " != 0x" << imm; return s.str(); }());
             if (m.last != (k + 1 == tc.exp_imm.size())) fail("completion " + std::to_string(k) + " last=" + std::to_string(m.last.to_uint()));
+            // a zero-length packet has no memCmd, so no write completion: its ImmDts must tell the shell not to wait for one
+            if (m.nodata != tc.payload.empty())         fail("completion " + std::to_string(k) + " nodata=" + std::to_string(m.nodata.to_uint()));
         }
 
         // ACK / NACK on the network TX side (checked for accepted and rejected rows, e.g. re-ACKed duplicates)
@@ -467,6 +473,19 @@ namespace
         }
         if (acks != (tc.exp_ack ? 1u : 0u)) fail("expected " + std::to_string(tc.exp_ack ? 1 : 0) + " ACK(s), got " + std::to_string(acks));
         if (nacks != (tc.exp_nack ? 1u : 0u)) fail("expected " + std::to_string(tc.exp_nack ? 1 : 0) + " NACK(s), got " + std::to_string(nacks));
+
+        // host view of the QP state (qp_state): a NAK that moves the QP to ERROR (Invalid Request, Remote Access, Remote
+        // Operational) must have told the host, and a QP that ACKs normally must not be in ERROR for the host (a QP set up again
+        // after an error must have been reported as such)
+        while (!tb.qp_state.empty()) {
+            const qpStateEvent ev = tb.qp_state.read();
+            tb.hostQpError[ev.qpn] = ev.error;
+        }
+        const uint16_t qpn = tc.dqp & 0xFFFF;
+        if (tc.exp_ack && tc.exp_syndrome >= 0x61 && tc.exp_syndrome <= 0x63 && !tb.hostQpError[qpn])
+            fail("host not told that QPN " + std::to_string(qpn) + " entered ERROR");
+        if (tc.exp_ack && tc.exp_syndrome == 0 && tb.hostQpError[qpn])
+            fail("host still sees QPN " + std::to_string(qpn) + " in ERROR, but it ACKs");
 
         return returnValue;
     }
@@ -675,8 +694,13 @@ int runMrcTransportProtocolTest()
         qpContext(READY_RECV, RSP_QP_0, 0x100, FIRST_RX_PSN_0, RKEY, 0x70000),
         qpContext(READY_RECV, RSP_QP_1, 0x200, 0xFFFFFE, RKEY, 0x80000),         // wrap, in order
         qpContext(READY_RECV, RSP_QP_2, 0x300, 0xFFFFFB, RKEY, 0x90000),         // wrap, ahead in window
-        qpContext(READY_RECV, RSP_QP_3, 0x400, FIRST_RX_PSN_3, RKEY, 0xA0000)    // fresh QP for the rows 21-23
+        qpContext(READY_RECV, RSP_QP_3, 0x400, FIRST_RX_PSN_3, RKEY, 0xA0000),   // fresh QP for the rows 21-23
+        qpContext(READY_RECV, RSP_QP_4, 0x500, FIRST_RX_PSN_C, RKEY, 0xB0000),   // concurrency P, Q, R: same epsn
+        qpContext(READY_RECV, RSP_QP_5, 0x600, FIRST_RX_PSN_C, RKEY, 0xC0000),
+        qpContext(READY_RECV, RSP_QP_6, 0x700, FIRST_RX_PSN_C, RKEY, 0xD0000)
     };
+    const uint16_t req[] = { REQ_QP_0, REQ_QP_1, REQ_QP_2, REQ_QP_3, REQ_QP_4, REQ_QP_5, REQ_QP_6 };
+    const size_t reqCount = sizeof(req) / sizeof(req[0]);
     // every QP gets RECVS receive WQEs after its setup, through qp_interface (virtual_address 0xCAFEBEEF, r_key = how many)
     for (const qpContext& c : rsp) {
         tb.qp_interface.write(c);
@@ -685,7 +709,7 @@ int runMrcTransportProtocolTest()
         trace << "{\"qp\": " << c.qp_num.to_uint() << ", \"epsn\": " << c.local_psn.to_uint() << "}\n";
     }
 
-    for (uint16_t qpn = REQ_QP_0; qpn <= REQ_QP_4; ++qpn) { // remote_psn = first PSN this QP sends
+    for (uint16_t qpn : req) { // remote_psn = first PSN this QP sends
         tb.qp_interface.write(qpContext(READY_RECV, qpn, qpn == REQ_QP_4 ? REQ_PSN_F : REQ_PSN, 0, RKEY, 0));
         tb.qp_interface.write(qpContext(READY_RECV, qpn, 0, 0, RECVS, 0xCAFEBEEF));
         tb.qp_connection_interface.write(ifConnReq(qpn, REMOTE_QPN + qpn - RSP_QP_0, REMOTE_IP, REMOTE_UDP_PORT));
@@ -695,7 +719,7 @@ int runMrcTransportProtocolTest()
 
     // the requestor QPs transmit their writes; the first transmissions are not part of any test case
     // host = 1 and laddr[51:48] = psn[3:0]: the completion of each write comes back with ackMeta.dst = psn[3:0]
-    for (uint16_t qpn = REQ_QP_0; qpn <= REQ_QP_4; ++qpn)
+    for (uint16_t qpn : req)
         for (uint32_t i = 0; i < REQ_WRITES; ++i) {
             const uint64_t psnTag = ((qpn == REQ_QP_4 ? REQ_PSN_F : REQ_PSN) + i) & 0xF;
             // send 6 writes, do not receive them, SEND them
@@ -710,8 +734,8 @@ int runMrcTransportProtocolTest()
         ++startupWrites;
         if (m.tos != TOS_DATA) { std::cerr << "[FAIL start-up write " << startupWrites << "] TOS " << hexTos(m.tos) << " != data " << hexTos(TOS_DATA) << std::endl; ++failures; }
     }
-    if (startupWrites != (REQ_QP_4 - REQ_QP_0 + 1) * REQ_WRITES) {
-        std::cerr << "[FAIL] " << startupWrites << " start-up write(s) on tx_meta, expected " << (REQ_QP_4 - REQ_QP_0 + 1) * REQ_WRITES << std::endl;
+    if (startupWrites != reqCount * REQ_WRITES) {
+        std::cerr << "[FAIL] " << startupWrites << " start-up write(s) on tx_meta, expected " << reqCount * REQ_WRITES << std::endl;
         ++failures;
     }
     while (!tb.tx_data.empty()) tb.tx_data.read();

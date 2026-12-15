@@ -56,7 +56,7 @@ LYNX_PKG   ?=
 HDL_DIR    := build/hdl
 COYOTE_HDL  = $(abspath $(COYOTE)/hw/hdl)
 XSIM_BIN    = $(XILINX_VIVADO)/bin
-HDL_TESTS   = 3
+HDL_TESTS   = 5
 
 # $(call XSIM,top,sources): compile, elaborate and run one testbench
 XSIM = cd $(abspath $(HDL_DIR)) && $(XSIM_BIN)/xvlog -sv -i $(COYOTE_HDL)/pkg lynx_pkg.sv $(COYOTE_HDL)/pkg/lynx_intf.sv $(2) && \
@@ -71,7 +71,10 @@ hdl:
 	  $(call XSIM,tb_rdma_imm_order,$(COYOTE_HDL)/common/queues/fifo.sv $(COYOTE_HDL)/common/queues/queue_meta.sv \
 	    $(COYOTE_HDL)/user/cq/rdma_imm_order.sv $(CURDIR)/src/hdl/user/cq/tb_rdma_imm_order.sv) && \
 	  $(call XSIM,tb_rdma_imm_csr,$(COYOTE_HDL)/pkg/axi_intf.sv $(COYOTE_HDL)/common/queues/fifo.sv $(COYOTE_HDL)/common/queues/queue_meta.sv \
-	    $(COYOTE_HDL)/user/cq/rdma_imm_csr.sv $(CURDIR)/src/hdl/user/cq/tb_rdma_imm_csr.sv) \
+	    $(COYOTE_HDL)/user/cq/rdma_imm_csr.sv $(CURDIR)/src/hdl/user/cq/tb_rdma_imm_csr.sv) && \
+	  $(call XSIM,tb_rdma_qp_state_arbiter,$(COYOTE_HDL)/network/rdma/rdma_qp_state_arbiter.sv \
+	    $(CURDIR)/src/hdl/network/rdma/tb_rdma_qp_state_arbiter.sv) && \
+	  $(call XSIM,tb_qp_state_flags,$(COYOTE_HDL)/shell/qp_state_flags.sv $(CURDIR)/src/hdl/shell/tb_qp_state_flags.sv) \
 	) | tee $(CURDIR)/$(LOG)
 	test $$(grep -c '^PASS' $(LOG)) -eq $(HDL_TESTS)
 

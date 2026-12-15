@@ -25,6 +25,7 @@
 // 4. stateTable2qpi_rsp           the whole entry
 // 5. stateTable2evt               qpStateEvent in the call that serves the request: (qpn, true) when an RX / CTRL write with error moves a QP
 //                                 that was not in ERROR to ERROR, (qpn, false) on a full QPI setup (flush of the old connection)
+// 6. m_axis_qp_state              the same events as 5., for the host
 
 namespace
 {
@@ -68,6 +69,7 @@ namespace
         hls::stream<stateTableEntry> stateTable2txIbh_rsp;
         hls::stream<stateTableEntry> stateTable2qpi_rsp;
         hls::stream<qpStateEvent>    stateTable2evt;
+        hls::stream<qpStateEvent>    m_axis_qp_state;
 
         void tickOneCycle()
         {
@@ -80,7 +82,8 @@ namespace
                 stateTable2rxCtrl_rsp,
                 stateTable2txIbh_rsp,
                 stateTable2qpi_rsp,
-                stateTable2evt
+                stateTable2evt,
+                m_axis_qp_state
             );
         }
     };
@@ -590,6 +593,20 @@ int runStateTableTest()
         }
         while (!tb.stateTable2evt.empty()) tb.stateTable2evt.read();
         if (expEvt) ++events[setup ? 0 : 1];
+
+        // the host gets exactly the same event
+        if (tb.m_axis_qp_state.size() != (expEvt ? 1u : 0u)) {
+            std::cerr << "[FAIL " << tc.name << "] host state events " << tb.m_axis_qp_state.size() << " != " << expEvt << std::endl;
+            ++failures;
+        }
+        if (expEvt && !tb.m_axis_qp_state.empty()) {
+            const qpStateEvent ev = tb.m_axis_qp_state.read();
+            if (ev.qpn != tc.qpn || ev.error != !setup) {
+                std::cerr << "[FAIL " << tc.name << "] host state event (qpn " << ev.qpn << ", error " << ev.error << ")" << std::endl;
+                ++failures;
+            }
+        }
+        while (!tb.m_axis_qp_state.empty()) tb.m_axis_qp_state.read();
     }
 
     // the rows above must exercise both kinds of event, and an error write on a QP already in ERROR (no event)

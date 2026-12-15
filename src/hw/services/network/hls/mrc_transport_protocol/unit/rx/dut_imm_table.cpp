@@ -12,6 +12,8 @@
 // 1. a request with hasImmDt stores immDt at slot rqmsn % MRC_MAX_WIMM, in whatever order the WriteIMMs arrive
 // 2. a request with immInc != 0 outputs immInc immMeta {qpn, imm} on m_axis_rx_imm_meta, read from head, head + 1, ...
 //    one per cycle, after the request has been read (store first, so a request can complete its own WriteIMM)
+// 3. every completion of a request carries the request's noData as nodata: a zero-length packet has no memCmd, so the shell
+//    must not wait for a write completion for the ImmDts it releases
 // head and immInc come from rx_exh_fsm (msn_table), so a row can use any head
 
 namespace
@@ -29,6 +31,7 @@ namespace
         uint32_t immDt;
         uint16_t head;
         uint8_t immInc;
+        bool noData = false; // the packet is a zero-length Write: expected nodata on all its completions
 
         // cycles run after writing the request, 0 = immInc + 1 (the read, then one completion per cycle)
         uint8_t cycles;
@@ -61,7 +64,7 @@ namespace
             if (got != exp) fail(field + " " + got.to_string(16) + " != " + exp.to_string(16));
         };
 
-        tb.rxExh2immTable_req.write(rxImmReq(tc.qpn, tc.hasImmDt, tc.rqmsn, tc.immDt, tc.head, tc.immInc));
+        tb.rxExh2immTable_req.write(rxImmReq(tc.qpn, tc.hasImmDt, tc.rqmsn, tc.immDt, tc.head, tc.immInc, tc.noData));
 
         // never more than one completion per cycle
         const int cycles = tc.cycles ? tc.cycles : tc.immInc + 1;
@@ -80,6 +83,7 @@ namespace
             expect("qpn",   m.qpn, tc.qpn);
             expect("ImmDt", m.imm, tc.exp_imm[k]);
             expect("last",  m.last, tc.exp_last.empty() ? k + 1 == tc.exp_imm.size() : tc.exp_last[k]);
+            expect("nodata", m.nodata, tc.noData);
         }
 
         // whatever is left (wrong counts above) must not leak into the next test case
@@ -135,6 +139,15 @@ namespace
         // all 32 bits of ImmDt are kept
         {.name = "IMM 25 ImmDt all ones",      .qpn = 9, .hasImmDt = true,  .rqmsn = 1, .immDt = 0xFFFFFFFF, .head = 1, .immInc = 1, .cycles = 0, .exp_imm = {0xFFFFFFFF}},
         {.name = "IMM 26 ImmDt bit 31 and 0",  .qpn = 9, .hasImmDt = true,  .rqmsn = 2, .immDt = 0x80000001, .head = 2, .immInc = 1, .cycles = 0, .exp_imm = {0x80000001}},
+
+        // zero-length packets (noData): a zero-length ONLY_IMM completes its own WriteIMM with nodata = 1; a zero-length plain
+        // ONLY that closes a hole gives nodata = 1 to the two WriteIMMs (with data) it releases; the next release, by a packet
+        // with data, has nodata = 0 again
+        {.name = "IMM 27 zero-length ONLY_IMM",       .qpn = 10, .hasImmDt = true,  .rqmsn = 1, .immDt = 0xA0000001, .head = 1, .immInc = 1, .noData = true, .cycles = 0, .exp_imm = {0xA0000001}},
+        {.name = "IMM 28 held 2",                     .qpn = 10, .hasImmDt = true,  .rqmsn = 2, .immDt = 0xA0000002, .head = 2, .immInc = 0, .cycles = 0, .exp_imm = {}},
+        {.name = "IMM 29 held 3",                     .qpn = 10, .hasImmDt = true,  .rqmsn = 3, .immDt = 0xA0000003, .head = 2, .immInc = 0, .cycles = 0, .exp_imm = {}},
+        {.name = "IMM 30 zero-length ONLY closes",    .qpn = 10, .hasImmDt = false, .rqmsn = 0, .immDt = 0,          .head = 2, .immInc = 2, .noData = true, .cycles = 0, .exp_imm = {0xA0000002, 0xA0000003}},
+        {.name = "IMM 31 with data, nodata = 0",      .qpn = 10, .hasImmDt = true,  .rqmsn = 4, .immDt = 0xA0000004, .head = 4, .immInc = 1, .cycles = 0, .exp_imm = {0xA0000004}},
     };
 } // namespace
 

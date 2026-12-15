@@ -20,6 +20,7 @@
 
 void rocev2_top(stream<net_axis<DATA_WIDTH> >& s_axis_rx_data, stream<net_axis<DATA_WIDTH> >& m_axis_tx_data,
                 stream<txMeta>& s_axis_sq_meta, stream<ackMeta>& m_axis_rx_ack_meta, stream<immMeta>& m_axis_rx_imm_meta,
+                stream<qpStateEvent>& m_axis_qp_state,
                 stream<memCmd>& m_axis_mem_write_cmd, stream<memCmd>& m_axis_mem_read_cmd,
                 stream<net_axis<DATA_WIDTH> >& m_axis_mem_write_data, stream<net_axis<DATA_WIDTH> >& s_axis_mem_read_data,
                 stream<qpContext>& s_axis_qp_interface, stream<ifConnReq>& s_axis_qp_conn_interface, ap_uint<128> local_ip_address,
@@ -60,6 +61,7 @@ namespace
         stream<txMeta> sq_meta;
         stream<ackMeta> ack_meta;
         stream<immMeta> imm_meta;
+        stream<qpStateEvent> qp_state;
         stream<memCmd> mem_write_cmd, mem_read_cmd;
         stream<qpContext> qp_interface;
         stream<ifConnReq> conn_interface;
@@ -71,7 +73,7 @@ namespace
 
         void tickOneCycle()
         {
-            rocev2_top(rx_data, tx_data, sq_meta, ack_meta, imm_meta, mem_write_cmd, mem_read_cmd, mem_write_data, mem_read_data,
+            rocev2_top(rx_data, tx_data, sq_meta, ack_meta, imm_meta, qp_state, mem_write_cmd, mem_read_cmd, mem_write_data, mem_read_data,
                        qp_interface, conn_interface, 0x0A000001, RDMA_DEFAULT_PORT,
 #ifdef DBG_IBV
                        dbg_0, dbg_1, dbg_2,
